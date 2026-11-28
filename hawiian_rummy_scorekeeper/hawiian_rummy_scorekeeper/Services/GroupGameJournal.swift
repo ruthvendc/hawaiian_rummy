@@ -16,26 +16,27 @@ final class GroupGameJournalRecord {
 }
 
 enum GroupGameJournalError: LocalizedError, Equatable {
-    case unavailable, staleEditor, invalidEntry
+    case unavailable, staleEditor, invalidEntry, readbackPending
 
     var errorDescription: String? {
         switch self {
-        case .unavailable: "Couldn’t open saved scoring on this iPhone."
+        case .unavailable: "Couldn’t open saved scoring on this device."
         case .staleEditor: "This scorecard changed. Review the latest scores before saving."
         case .invalidEntry: "Couldn’t read saved scoring for this game."
+        case .readbackPending: "Waiting for the confirmed shared scores."
         }
     }
 }
 
 @MainActor
 final class GroupGameJournal {
-    struct Namespace: Codable, Equatable {
+    struct Namespace: Codable, Hashable {
         let account: String
         let container: String
         let environment: String
     }
 
-    struct Scope: Codable, Equatable {
+    struct Scope: Codable, Hashable {
         let namespace: Namespace
         let groupID: UUID
         let zoneOwner: String
@@ -60,11 +61,12 @@ final class GroupGameJournal {
             case pendingSync, pendingConfirmation, synced(revision: Int), needsReview
         }
 
-        let request: GroupGameOperation
+        var request: GroupGameOperation
         let sequence: Int
         let roundNumber: Int
         let createdAt: Date
         var state: State
+        var committedVersion: GroupGameVersion?
     }
 
     struct Entry: Codable {
@@ -76,16 +78,20 @@ final class GroupGameJournal {
         var editID = UUID()
         var lastSequence = 0
         var operations: [Operation] = []
+        var replayBlocked: Bool?
+        var retryNotBefore: Date?
 
         var canResume: Bool { isEligible && (confirmed.header.status == .inProgress || !operations.isEmpty) }
-        var needsReview: Bool { operations.contains { $0.state == .needsReview } }
+        var needsReview: Bool { replayBlocked == true || operations.contains { $0.state == .needsReview } }
         var syncStatus: String {
-            if needsReview { return "Needs review · Local scores kept on this iPhone" }
-            let pendingConfirmation = operations.first?.state == .pendingConfirmation
-            if operations.contains(where: { $0.state == .pendingSync }) {
-                return pendingConfirmation ? "Pending confirmation · More scores saved on this iPhone" : "Saved on this iPhone · Pending sync"
+            if needsReview { return "Needs review · Local scores kept on this device" }
+            return switch operations.first?.state {
+            case .pendingConfirmation: "Pending confirmation · \(operations.count) remaining"
+            case .synced: "Refreshing shared scores"
+            case .pendingSync: "Saved on this device · Waiting to sync (\(operations.count))"
+            case .needsReview: "Needs review · Local scores kept on this device"
+            case nil: "Synced"
             }
-            return pendingConfirmation ? "Saved on this iPhone · Pending confirmation" : "Synced"
         }
 
         func scorecard() throws -> GroupGameSnapshot {
@@ -133,36 +139,30 @@ final class GroupGameJournal {
                 guard var entry = previous else {
                     return eligible ? Entry(scope: scope, confirmed: snapshot, access: access, isEligible: true) : nil
                 }
-                guard snapshot.header.version.revision >= entry.confirmed.header.version.revision else { return nil }
-                if let head = entry.operations.first, case .synced(let revision) = head.state,
-                   snapshot.header.version.revision >= revision {
-                    if entry.operations.count == 1 || snapshot.header.version.revision == revision {
-                        entry.operations.removeFirst()
-                        entry.confirmed = snapshot
-                    } else {
-                        // Keep the original base and queued suffix if another writer advanced past the receipt.
-                        entry.flagUnsentOperations()
-                    }
-                }
-                if entry.operations.isEmpty {
-                    if entry.confirmed == snapshot, entry.access == access, entry.isEligible == eligible,
-                       previous?.operations.isEmpty == true { return nil }
-                    entry.confirmed = snapshot
-                    entry.access = access
-                    entry.isEligible = eligible
-                    return entry
-                }
-                let shouldFlag = !eligible || (entry.operations.first?.state == .pendingSync &&
-                                               entry.confirmed.header.version != snapshot.header.version)
-                if shouldFlag {
-                    // A terminal snapshot can be the result of the very request we still need to confirm.
-                    entry.flagUnsentOperations(preserveConfirmation: assigned)
-                }
+                // Only the replay checkpoint may advance the base of a dirty journal.
+                guard entry.operations.isEmpty, snapshot.header.version.revision >= entry.confirmed.header.version.revision,
+                      entry.confirmed != snapshot || entry.access != access || entry.isEligible != eligible else { return nil }
+                entry.confirmed = snapshot
+                entry.access = access
                 entry.isEligible = eligible
-                if previous?.isEligible == entry.isEligible, previous?.confirmed == entry.confirmed,
-                   previous?.operations.map(\.state) == entry.operations.map(\.state) { return nil }
                 return entry
             }
+        }
+
+        func prepare(_ operationID: UUID, against version: GroupGameVersion) throws -> GroupGameOperation {
+            let saved = try store.update(scope, changesScorecard: false) { previous in
+                guard var entry = previous, !entry.needsReview, let head = entry.operations.first,
+                      head.request.id == operationID, head.state == .pendingSync,
+                      head.request.expectedVersion == nil, entry.confirmed.header.version == version else {
+                    throw GroupGameJournalError.staleEditor
+                }
+                entry.operations[0].request = GroupGameOperation(id: operationID, groupID: scope.groupID,
+                    gameID: scope.gameID, expectedVersion: version, action: head.request.action)
+                entry.operations[0].state = .pendingConfirmation
+                return entry
+            }
+            guard let request = saved?.operations.first?.request else { throw GroupGameJournalError.invalidEntry }
+            return request
         }
 
         func append(_ action: GroupGameOperation.Action, editID: UUID, submitImmediately: Bool) throws -> Entry {
@@ -188,12 +188,58 @@ final class GroupGameJournal {
         }
 
         func acknowledge(_ receipt: GroupGameReceipt) throws -> Entry? {
-            try store.update(scope) { previous in
+            try store.update(scope, changesScorecard: false) { previous in
                 guard var entry = previous, let head = entry.operations.first, head.request.id == receipt.operationID,
                       receipt.gameID == scope.gameID, head.state == .pendingConfirmation,
                       let version = head.request.expectedVersion, receipt.revision > version.revision,
-                      receipt.revision - version.revision == 1 else { return nil }
+                      receipt.revision - version.revision == 1 else { throw GroupGameJournalError.staleEditor }
                 entry.operations[0].state = .synced(revision: receipt.revision)
+                entry.operations[0].committedVersion = receipt.committedVersion
+                return entry
+            }
+        }
+
+        func checkpoint(_ snapshot: GroupGameSnapshot, access: GroupRosterAccess, operationID: UUID) throws -> Entry? {
+            try store.update(scope) { previous in
+                guard var entry = previous, !entry.needsReview, let head = entry.operations.first,
+                      head.request.id == operationID, case .synced(let revision) = head.state,
+                      snapshot.header.id == scope.gameID, snapshot.header.groupID == scope.groupID else {
+                    throw GroupGameJournalError.staleEditor
+                }
+                let version = snapshot.header.version
+                guard version.revision >= revision else { throw GroupGameJournalError.readbackPending }
+                let assigned = access.canAdd && access.isScorekeeper(snapshot.header.scorekeeperKey)
+                let eligible = assigned && snapshot.header.status == .inProgress
+                if version.revision == revision {
+                    var expected = entry.confirmed
+                    try GroupGameScoringTransition.apply(head.request.action, to: &expected, at: head.createdAt)
+                    guard (head.committedVersion == nil || head.committedVersion == version),
+                          expected.rounds == snapshot.rounds, expected.header.status == snapshot.header.status,
+                          expected.header.participants == snapshot.header.participants,
+                          expected.header.scorekeeperKey == snapshot.header.scorekeeperKey,
+                          expected.header.creatorKey == snapshot.header.creatorKey else {
+                        throw GroupGameError.staleGame
+                    }
+                } else if entry.operations.count > 1 {
+                    entry.flagUnsentOperations()
+                    entry.isEligible = eligible
+                    return entry
+                }
+                entry.operations.removeFirst()
+                entry.confirmed = snapshot
+                entry.access = access
+                entry.isEligible = eligible
+                entry.retryNotBefore = nil
+                if !eligible { entry.flagUnsentOperations() }
+                return entry
+            }
+        }
+
+        func deferRetry(until date: Date) throws {
+            _ = try store.update(scope, changesScorecard: false) { previous in
+                guard var entry = previous, !entry.operations.isEmpty, !entry.needsReview,
+                      date > (entry.retryNotBefore ?? .distantPast) else { return nil }
+                entry.retryNotBefore = date
                 return entry
             }
         }
@@ -201,13 +247,11 @@ final class GroupGameJournal {
         func flagForReview(operationID: UUID? = nil, hide: Bool = false) throws -> Entry? {
             try store.update(scope) { previous in
                 guard var entry = previous else { return nil }
-                if let operationID {
-                    guard let head = entry.operations.first, head.request.id == operationID,
-                          head.state == .pendingConfirmation else { return nil }
-                }
+                if let operationID, entry.operations.first?.request.id != operationID { return nil }
                 entry.flagUnsentOperations()
+                if !entry.operations.isEmpty { entry.replayBlocked = true }
                 if hide { entry.isEligible = false }
-                if previous?.isEligible == entry.isEligible,
+                if previous?.isEligible == entry.isEligible, previous?.replayBlocked == entry.replayBlocked,
                    previous?.operations.map(\.state) == entry.operations.map(\.state) { return nil }
                 return entry
             }
@@ -228,14 +272,22 @@ final class GroupGameJournal {
         self.save = save
     }
 
-    func entries(in namespace: Namespace) throws -> [Entry] {
+    func entries(in namespace: Namespace, onUnreadableEntry: (() -> Void)? = nil) throws -> [Entry] {
         let key = try Self.key(for: namespace)
         let context = ModelContext(container)
         let records = try context.fetch(FetchDescriptor<GroupGameJournalRecord>(predicate: #Predicate { $0.namespace == key }))
-        return try records.map { record in
-            let entry = try JSONDecoder().decode(Entry.self, from: record.payload)
-            guard entry.formatVersion == 1, entry.scope.namespace == namespace else { throw GroupGameJournalError.invalidEntry }
-            return entry
+        return try records.compactMap { record in
+            do {
+                let entry = try decode(record)
+                guard entry.scope.namespace == namespace, try Self.key(for: entry.scope) == record.key else {
+                    throw GroupGameJournalError.invalidEntry
+                }
+                return entry
+            } catch {
+                guard let onUnreadableEntry else { throw error }
+                onUnreadableEntry()
+                return nil
+            }
         }
     }
 
@@ -243,14 +295,14 @@ final class GroupGameJournal {
         try decode(record(for: Self.key(for: scope), in: ModelContext(container)), scope: scope)
     }
 
-    private func update(_ scope: Scope, apply: (Entry?) throws -> Entry?) throws -> Entry? {
+    private func update(_ scope: Scope, changesScorecard: Bool = true, apply: (Entry?) throws -> Entry?) throws -> Entry? {
         let context = ModelContext(container)
         context.autosaveEnabled = false
         let key = try Self.key(for: scope)
         let record = try record(for: key, in: context)
         let previous = try decode(record, scope: scope)
         guard var entry = try apply(previous) else { return previous }
-        entry.editID = UUID()
+        if changesScorecard { entry.editID = UUID() }
         let payload = try JSONEncoder().encode(entry)
         if let record {
             record.payload = payload
@@ -269,9 +321,15 @@ final class GroupGameJournal {
 
     private func decode(_ record: GroupGameJournalRecord?, scope: Scope) throws -> Entry? {
         guard let record else { return nil }
+        let entry = try decode(record)
+        guard entry.scope == scope else { throw GroupGameJournalError.invalidEntry }
+        return entry
+    }
+
+    private func decode(_ record: GroupGameJournalRecord) throws -> Entry {
         let entry = try JSONDecoder().decode(Entry.self, from: record.payload)
-        guard entry.formatVersion == 1, entry.scope == scope, entry.confirmed.header.id == scope.gameID,
-              entry.confirmed.header.groupID == scope.groupID else { throw GroupGameJournalError.invalidEntry }
+        guard entry.formatVersion == 1, entry.confirmed.header.id == entry.scope.gameID,
+              entry.confirmed.header.groupID == entry.scope.groupID else { throw GroupGameJournalError.invalidEntry }
         return entry
     }
 

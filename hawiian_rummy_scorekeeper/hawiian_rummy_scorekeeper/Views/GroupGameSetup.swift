@@ -1,148 +1,57 @@
 #if DEBUG
-import Network
-import Observation
 import SwiftUI
 
-@Observable
-final class GroupGameSetup {
-    struct LoadKey: Equatable {
-        let group: GroupSummary?
-        let session: UUID
-        let online: Bool
-    }
+struct GroupGameSetupLifecycle: ViewModifier {
+    @Environment(\.scenePhase) private var scenePhase
+    let setup: GroupGameSetup
+    let showsGroups: Bool
 
-    let groups: GroupsModel
-    var groupID: UUID? {
-        didSet {
-            guard groupID != oldValue else { return }
-            selection = GroupGameSelection()
-            roster = nil
-            loadedKey = nil
-            loadIssue = nil
-            saveIssue = nil
-        }
-    }
-    var online = false
-    private(set) var selection = GroupGameSelection()
-    private(set) var isLoading = false
-    private(set) var isSaving = false
-    private(set) var loadIssue: String?
-    private(set) var saveIssue: String?
-    private var loadedKey: LoadKey?
-    private var roster: GroupRosterContents?
-    private var request = UUID()
-    private var pending: GroupGameOperation?
+    private var rosterLoadKey: GroupGameSetup.LoadKey? { showsGroups ? setup.loadKey : nil }
 
-    init(groups: GroupsModel) { self.groups = groups }
-
-    var choices: [GroupSummary] { groups.account == nil || groups.isStale ? [] : groups.groups }
-    var group: GroupSummary? { choices.first { $0.id == groupID } }
-    var loadKey: LoadKey { LoadKey(group: group, session: groups.accountGeneration, online: online) }
-    var activePlayers: [GroupPlayerIdentity] {
-        loadedKey == loadKey ? roster?.players.filter { $0.retiredAt == nil } ?? [] : []
-    }
-    var hasLoadedRoster: Bool { loadedKey == loadKey && roster != nil }
-    var canWrite: Bool { hasLoadedRoster && roster?.access.canAdd == true }
-    var canEditSelection: Bool { !isSaving && pending == nil }
-    var canStart: Bool { online && group != nil && canWrite && !isSaving && (pending != nil || selection.canStart) }
-
-    func select(_ id: UUID, isSelected: Bool) {
-        guard canEditSelection, activePlayers.contains(where: { $0.id == id }) else { return }
-        selection.select(id, isSelected: isSelected)
-    }
-
-    func accountChanged() {
-        groupID = nil
-        pending = nil
-        selection = GroupGameSelection()
-        roster = nil
-        loadedKey = nil
-        saveIssue = nil
-    }
-
-    func loadRoster() async {
-        guard !Task.isCancelled else { return }
-        let key = loadKey
-        let id = UUID()
-        request = id
-        loadedKey = nil
-        isLoading = false
-        loadIssue = nil
-        guard key.online, let group = key.group else { return }
-        isLoading = true
-        defer { if request == id { isLoading = false } }
-        do {
-            let fetched = try await groups.loadRoster(for: group)
-            guard request == id, key == loadKey, !Task.isCancelled else { return }
-            roster = fetched
-            loadedKey = key
-            // An ambiguous save keeps its original ordered IDs for receipt recovery.
-            if pending == nil { selection.retainActivePlayers(fetched.players) }
-        } catch is CancellationError {
-            return
-        } catch {
-            guard request == id, key == loadKey, !Task.isCancelled else { return }
-            loadIssue = GroupsModel.message(for: error)
-        }
-    }
-
-    func start() async -> GroupGameRoute? {
-        guard canStart, let group else { return nil }
-        let session = groups.accountGeneration
-        let account = groups.account
-        let operation = pending ?? .create(groupID: group.id, gameID: UUID(), playerIDs: selection.playerIDs)
-        pending = operation
-        isSaving = true
-        saveIssue = nil
-        defer { isSaving = false }
-        do {
-            let receipt = try await groups.withSharedGroup(group, session: session) { repository, account in
-                try await repository.games(for: group, account: account).perform(operation)
+    func body(content: Content) -> some View {
+        content
+            .interactiveDismissDisabled(setup.isSaving)
+            .onAppear { setup.setPickerActive(showsGroups) }
+            .onDisappear { setup.setPickerActive(false) }
+            .onChange(of: showsGroups) { _, showsGroups in setup.setPickerActive(showsGroups) }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                setup.setSceneActive(phase == .active, isBackground: phase == .background)
             }
-            pending = nil
-            return GroupGameRoute(group: group, gameID: receipt.gameID)
-        } catch {
-            guard groups.account == account else { return nil }
-            saveIssue = GroupsModel.message(for: error)
-            if (error as? GroupGameError) == .invalidPlayers {
-                pending = nil
-                await loadRoster()
-            } else if !groups.containsGroup(group) {
-                pending = nil
-            } else {
-                saveIssue = (saveIssue ?? "") + " Tap Start Game again to check the same request."
+            .onChange(of: setup.choicesContext) { _, _ in setup.updateChoices() }
+            .task(id: rosterLoadKey) {
+                if showsGroups { await setup.loadRoster() }
             }
-            return nil
-        }
+            .onChange(of: setup.groups.account) { previous, _ in
+                if previous != nil { setup.accountChanged() }
+            }
     }
 }
 
 struct GroupGameSetupFields: View {
-    @Bindable var setup: GroupGameSetup
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var hasPath = false
+    let setup: GroupGameSetup
     @ScaledMetric(relativeTo: .body) private var selectionBadgeSize: CGFloat = 34
 
     var body: some View {
         Section("Group") {
-            if setup.groups.isRefreshing && setup.choices.isEmpty {
-                ProgressView("Finding groups…")
-            }
             if setup.choices.isEmpty {
-                Text(setup.groups.refreshIssue ?? "Join or create a group in the Groups tab.")
-                    .foregroundStyle(.secondary)
-                if setup.online {
-                    Button("Refresh Groups") { Task { await setup.groups.refresh() } }
-                        .disabled(setup.groups.isRefreshing)
+                if setup.isCheckingChoices || setup.groups.isRefreshing {
+                    ProgressView("Checking groups…")
+                } else if setup.online && setup.choicesIssue == nil {
+                    Text(emptyChoicesMessage).foregroundStyle(.secondary)
                 }
             } else {
-                Picker("Group", selection: $setup.groupID) {
-                    Text("Choose a group").tag(nil as UUID?)
+                Picker("Group", selection: Binding(get: { setup.group?.scope }, set: { setup.selectedScope = $0 })) {
+                    Text("Choose a group").tag(nil as GroupSummary.Scope?)
                     ForEach(setup.choices) { group in
-                        Text(group.name).tag(Optional(group.id))
+                        Text(group.name).tag(Optional(group.scope))
                     }
                 }
                 .disabled(!setup.canEditSelection)
+            }
+            if let issue = setup.choicesIssue { Text(issue).foregroundStyle(.secondary) }
+            if setup.online && (setup.choices.isEmpty || setup.choicesIssue != nil) {
+                Button("Refresh Groups") { Task { await setup.refreshChoices() } }
+                    .disabled(setup.groups.isRefreshing || setup.isCheckingChoices)
             }
         }
         Section {
@@ -154,8 +63,6 @@ struct GroupGameSetupFields: View {
                 } else if let issue = setup.loadIssue {
                     Text(issue).foregroundStyle(.secondary)
                     Button("Refresh Players") { Task { await setup.loadRoster() } }
-                } else if setup.hasLoadedRoster && !setup.canWrite {
-                    Text("Your membership allows you to view games in this group.").foregroundStyle(.secondary)
                 } else if setup.hasLoadedRoster {
                     if setup.activePlayers.isEmpty {
                         Text("Add or restore players in the group's Players screen.").foregroundStyle(.secondary)
@@ -172,23 +79,16 @@ struct GroupGameSetupFields: View {
         } footer: {
             Text("Choose at least two players in scoring order.")
         }
-        .task {
-            let monitor = NWPathMonitor()
-            for await path in monitor {
-                hasPath = path.status == .satisfied
-                setup.online = hasPath && scenePhase == .active
-            }
+    }
+
+    private var emptyChoicesMessage: String {
+        if setup.groups.groups.isEmpty {
+            return setup.groups.refreshIssue ?? "Join or create a group in the Groups tab."
         }
-        .task(id: setup.online) {
-            if setup.online { await setup.groups.refresh() }
+        if setup.groups.gameCreationSession == nil {
+            return setup.groups.refreshIssue ?? "Verify your iCloud account to choose a group."
         }
-        .task(id: setup.loadKey) { await setup.loadRoster() }
-        .onChange(of: scenePhase) { _, phase in setup.online = hasPath && phase == .active }
-        .onChange(of: setup.groups.groups) { _, groups in
-            if let id = setup.groupID, !groups.contains(where: { $0.id == id }) {
-                setup.accountChanged()
-            }
-        }
+        return "None of your groups currently allow you to start a game."
     }
 
     private func playerRow(_ player: GroupPlayerIdentity) -> some View {

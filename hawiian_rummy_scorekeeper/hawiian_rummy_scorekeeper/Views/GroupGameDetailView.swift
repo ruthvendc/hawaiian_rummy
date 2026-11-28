@@ -4,6 +4,7 @@ import SwiftUI
 
 struct GroupGameDetailView: View {
     let route: GroupGameRoute
+    private let model: GroupsModel
     @Environment(\.scenePhase) private var scenePhase
     @State private var hasPath: Bool?
     @State private var scoring: GroupGameScoring
@@ -14,6 +15,7 @@ struct GroupGameDetailView: View {
 
     init(route: GroupGameRoute, model: GroupsModel) {
         self.route = route
+        self.model = model
         _scoring = State(initialValue: GroupGameScoring(route: route, groups: model))
     }
 
@@ -62,6 +64,7 @@ struct GroupGameDetailView: View {
         .task(id: scoring.canView) {
             if scoring.canView { await scoring.refresh() } else { scoring.discardInaccessibleGame() }
         }
+        .onChange(of: model.gameSync.changeID) { _, _ in scoring.journalDidChange() }
         .onChange(of: scoring.draft != nil) { _, hasDraft in showingScoreEntry = hasDraft }
         .sheet(isPresented: $showingScoreEntry, onDismiss: {
             if let draft = scoring.draft, draft.values == draft.originalValues { scoring.closeDraft() }
@@ -322,11 +325,11 @@ private struct GroupGameConnectionStatus: View {
                 .foregroundStyle(.secondary)
         }
         if let status = scoring.syncStatus { Text(status).foregroundStyle(.secondary) }
-        if !scoring.isBusy && scoring.awaitingReadback {
+        if !scoring.isBusy && scoring.awaitingOwnerReadback {
             Text("Change saved. Refresh to see the latest scores.").foregroundStyle(.secondary)
         }
         if let issue = scoring.changeIssue { Text(issue).foregroundStyle(.secondary) }
-        if scoring.pending != nil && !scoring.isSubmitting {
+        if scoring.hasRetryRequest && !scoring.isSubmitting {
             Button("Retry Change") { Task { await scoring.retry() } }.disabled(!scoring.canRetry)
         }
     }

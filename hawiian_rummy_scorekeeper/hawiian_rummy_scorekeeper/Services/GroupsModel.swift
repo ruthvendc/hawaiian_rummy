@@ -15,6 +15,11 @@ enum GroupRosterChange {
 
 @Observable
 final class GroupsModel {
+    struct GameCreationSession: Equatable {
+        let session: UUID
+        let path: UUID
+    }
+
     private enum DiscoveryInterrupted: LocalizedError {
         case contextChanged
 
@@ -24,6 +29,8 @@ final class GroupsModel {
     @ObservationIgnored private lazy var repository = GroupRepository(containerIdentifier: containerIdentifier)
     @ObservationIgnored private lazy var cache = try? GroupCache(url: cacheURL)
     @ObservationIgnored private var scoringJournal: GroupGameJournal?
+    let gameSync = GroupGameSyncCoordinator()
+    private var gameSyncForeground = false
     private let containerIdentifier: String
     private let cacheURL: URL?
     private let journalURL: URL?
@@ -45,6 +52,7 @@ final class GroupsModel {
     private var discoveryRefreshQueued = false
     private var discoveryPathAvailable: Bool?
     private var discoveryPathGeneration = UUID()
+    private var gameCreationPathGeneration = UUID()
     private var groupCacheGeneration = UUID()
     var actionIssue: String?
 
@@ -54,6 +62,11 @@ final class GroupsModel {
 
     var groups: [GroupSummary] { snapshot.groups }
     var accountGeneration: UUID { generation }
+    var hasDiscoveryPath: Bool { discoveryPathAvailable == true }
+    var gameCreationSession: GameCreationSession? {
+        guard hasDiscoveryPath, let account, scoringAccount == account else { return nil }
+        return GameCreationSession(session: generation, path: gameCreationPathGeneration)
+    }
 
     init(containerIdentifier: String, cacheURL: URL? = nil, journalURL: URL? = nil) {
         self.containerIdentifier = containerIdentifier
@@ -62,10 +75,13 @@ final class GroupsModel {
     }
 
     func updateDiscoveryPath(available: Bool) {
+        // Reachability notifications still fence discovery and replay, while the picker rechecks after actual connectivity loss.
+        if available != discoveryPathAvailable { gameCreationPathGeneration = UUID() }
         discoveryPathAvailable = available
         discoveryPathGeneration = UUID()
         discoveryRefreshQueued = true
         if !available { isStale = !groups.isEmpty }
+        requestGameSync()
     }
 
     func receive(_ metadata: CKShare.Metadata) -> Bool {
@@ -178,6 +194,7 @@ final class GroupsModel {
             }
             scoringAccount = verified
             trace?.identifyTarget(account: verified, groups: groups)
+            requestGameSync()
             refreshIssue = nil
             guard discoveryPathAvailable == true else {
                 isStale = !groups.isEmpty
@@ -453,12 +470,70 @@ final class GroupsModel {
         groups.contains { $0.scope == group.scope }
     }
 
+    func gameCreationAccess(for group: GroupSummary, session: GameCreationSession) async throws -> GroupRosterAccess {
+        guard gameCreationSession == session, let account else { throw CancellationError() }
+        guard containsGroup(group) else { throw GroupRosterError.accessLost }
+        do {
+            let access = try await repository.roster(for: group, account: account).authorize()
+            try Task.checkCancellation()
+            guard gameCreationSession == session else { throw CancellationError() }
+            return access
+        } catch {
+            if !Task.isCancelled, gameCreationSession == session, Self.isAccountLoss(error) { invalidateAccount() }
+            throw error
+        }
+    }
+
     func gameJournal(for route: GroupGameRoute, account expectedAccount: String?) throws -> GroupGameJournal.Game {
         guard let scoringAccount, scoringAccount == expectedAccount, containsGroup(route.group) else {
             throw GroupRepositoryError.accountTemporarilyUnavailable
         }
         let store = try openScoringJournal()
         return GroupGameJournal.Game(store: store, scope: .init(namespace: journalNamespace(scoringAccount), route: route))
+    }
+
+    func setGameSyncForeground(_ active: Bool) {
+        gameSyncForeground = active
+        requestGameSync()
+    }
+
+    func requestGameSync() {
+        guard gameSyncForeground, discoveryPathAvailable == true, scoringAccount != nil,
+              !gameSync.automaticReplayPaused else { return }
+        gameSync.schedule { [weak self] in
+            guard let self, self.gameSyncForeground, self.discoveryPathAvailable == true,
+                  let account = self.scoringAccount, !self.gameSync.automaticReplayPaused else { return [] }
+            let journal = try self.openScoringJournal()
+            var unreadable = 0
+            let entries = try journal.entries(in: self.journalNamespace(account), onUnreadableEntry: { unreadable += 1 })
+            if unreadable > 0 {
+                GroupAccountLaunchDiagnostic.activeTrace?.record("Group sync skipped \(unreadable) unreadable journal row(s) · data kept")
+            }
+            return entries.compactMap { entry in
+                guard !entry.operations.isEmpty, !entry.needsReview else { return nil }
+                return self.gameSyncJob(for: .init(store: journal, scope: entry.scope))
+            }
+        }
+    }
+
+    func gameSyncJob(for journal: GroupGameJournal.Game) -> GroupGameSyncCoordinator.Job {
+        let scope = journal.scope
+        let session = generation
+        let path = discoveryPathGeneration
+        let account = scope.namespace.account
+        // The journal identifies the exact zone. A cache omission cannot stand in for a live membership check.
+        let group = GroupSummary(id: scope.groupID, zoneOwner: scope.zoneOwner, name: "", isOwner: scope.isOwner)
+        return .init(journal: journal, isCurrent: { [weak self] in
+            guard let self else { return false }
+            return self.gameSyncForeground && self.generation == session && self.scoringAccount == account &&
+                scope.namespace == self.journalNamespace(account) && self.discoveryPathIsCurrent(path)
+        }, load: { [self] in
+            try await repository.games(for: group, account: account).loadWithAccess(scope.gameID)
+        }, receipt: { [self] operation in
+            try await repository.games(for: group, account: account).receipt(for: operation)
+        }, submit: { [self] operation in
+            try await repository.games(for: group, account: account).perform(operation)
+        })
     }
 
     func resumableGames() throws -> [GroupGameJournal.ResumeItem] {
@@ -508,7 +583,7 @@ final class GroupsModel {
             }
             trace?.recordJournal(entry, outcome: "included in resume results")
             return GroupGameJournal.ResumeItem(route: GroupGameRoute(group: group, gameID: entry.scope.gameID),
-                                               header: game.header, syncStatus: entry.syncStatus)
+                                               header: game.header, syncStatus: gameSync.status(for: entry))
         }
     }
 

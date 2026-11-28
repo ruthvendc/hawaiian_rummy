@@ -41,6 +41,7 @@ struct ContentView: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             gameNight.setSceneActive(phase == .active)
             #if DEBUG
+            groups.setGameSyncForeground(phase == .active)
             if phase == .active { Task { await groups.refresh() } }
             #endif
         }

@@ -97,7 +97,7 @@ struct GroupGameStore {
             try access.requireAdd()
         }
         let revision = try resultRevision(for: operation)
-        let fingerprint = GroupRoster.digest("game-operation-v1:" + String(decoding: try encode(operation), as: UTF8.self))
+        let fingerprint = try operationFingerprint(operation)
         if let receipt = try await findReceipt(for: operation, revision: revision, key: access.creatorKey, fingerprint: fingerprint) {
             return receipt
         }
@@ -128,8 +128,13 @@ struct GroupGameStore {
             guard let stored = saved[receiptID] else {
                 throw GroupAtomicWriteError.unconfirmed(GroupGameError.invalidRecord)
             }
-            return try decodeReceipt(stored, operation: operation, revision: revision,
-                                     key: access.creatorKey, fingerprint: fingerprint)
+            var receipt = try decodeReceipt(stored, operation: operation, revision: revision,
+                                            key: access.creatorKey, fingerprint: fingerprint)
+            if let header = saved[gameID(operation.gameID)], let tag = header.changeTag,
+               header.record["revision"] as? Int == revision {
+                receipt.committedVersion = GroupGameVersion(revision: revision, changeTag: tag)
+            }
+            return receipt
         } catch let error as CKError where error.code == .limitExceeded {
             if case .delete = operation.action { throw GroupGameError.deletionTooLarge }
             throw error
@@ -143,6 +148,18 @@ struct GroupGameStore {
             if case GroupAtomicWriteError.conflict = error { throw GroupGameError.staleGame }
             throw error
         }
+    }
+
+    func receipt(for operation: GroupGameOperation) async throws -> GroupGameReceipt? {
+        guard operation.groupID == groupID else { throw GroupGameError.wrongGroup }
+        let access = try await authorize()
+        if operation.action.requiresOwner { try access.requireOwner() } else { try access.requireAdd() }
+        return try await findReceipt(for: operation, revision: resultRevision(for: operation),
+                                     key: access.creatorKey, fingerprint: operationFingerprint(operation))
+    }
+
+    private func operationFingerprint(_ operation: GroupGameOperation) throws -> String {
+        GroupRoster.digest("game-operation-v1:" + String(decoding: try encode(operation), as: UTF8.self))
     }
 
     private func resultRevision(for operation: GroupGameOperation) throws -> Int {

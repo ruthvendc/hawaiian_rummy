@@ -229,6 +229,7 @@ struct GroupsFoundationChecks {
         try check(legacySnapshot.groupRosters == nil, "Existing cache snapshots decode without roster data")
         try await rosterCacheChecks(directory: directory, group: owned, otherGroup: joined)
         try await offlineDiscoveryChecks(directory: directory)
+        try await gameCreationChoicesChecks(directory: directory, owned: owned, joined: joined)
         print("Groups Foundation checks passed.")
     }
 
@@ -376,6 +377,133 @@ struct GroupsFoundationChecks {
         try check(model.scoringAccount == "different-account" && (try model.resumableGames()).isEmpty &&
                   (try game.load())?.operations.first?.request.id == operationID,
                   "A different account cannot read the old journal and its pending scores survive the switch")
+    }
+
+    private static func gameCreationChoicesChecks(directory: URL, owned: GroupSummary, joined: GroupSummary) async throws {
+        let model = onlineModel(cacheURL: directory.appending(path: "creation-choices.store"))
+        let account = "creation-account"
+        let readOnly = GroupSummary(id: UUID(), zoneOwner: "reader-owner", name: "Read-only", isOwner: false)
+        let cached = [owned, joined, readOnly]
+        await model.refresh(accountID: { account }, discover: { GroupDiscoveryResult(groups: cached) })
+
+        let authorization = ChoiceAuthorization(account: account)
+        let setup = GroupGameSetup(groups: model, authorize: { group, _ in try await authorization.check(group) })
+        setup.setSceneActive(true)
+        setup.setPickerActive(true)
+        try await waitFor("Initial group checks start in parallel") {
+            cached.allSatisfy { authorization.calls(for: $0) == 1 }
+        }
+        try check(setup.isCheckingChoices && setup.choices.isEmpty, "Unverified groups wait for live eligibility")
+        setup.updateChoices()
+        setup.setSceneActive(false)
+        setup.setSceneActive(true)
+        setup.updateChoices(recheck: true)
+        authorization.allow(joined, role: .editor)
+        try await waitFor("A verified editor appears while other checks are pending") { setup.choices == [joined] }
+        setup.selectedScope = joined.scope
+        let selectedRoster = setup.loadKey
+        authorization.allow(owned, role: .owner)
+        authorization.allow(readOnly, role: .reader)
+        try await waitFor("Initial verification finishes") { !setup.isCheckingChoices }
+        try check(setup.choices == [owned, joined] && setup.loadKey == selectedRoster && !setup.canStart &&
+                  cached.allSatisfy { authorization.calls(for: $0) == 1 },
+                  "Selection and repeated requests leave eligibility checks coalesced, with a live roster still required")
+
+        let renamed = GroupSummary(id: owned.id, zoneOwner: owned.zoneOwner, name: "Renamed", isOwner: owned.isOwner)
+        await model.refresh(accountID: { account }, discover: {
+            GroupDiscoveryResult(groups: [joined, renamed], skippedRoots: 1)
+        })
+        model.updateDiscoveryPath(available: true)
+        setup.updateChoices()
+        try check(model.isStale && setup.choices == [joined, renamed] && setup.loadKey == selectedRoster &&
+                  cached.allSatisfy { authorization.calls(for: $0) == 1 },
+                  "Partial discovery, reordered or renamed groups, and a reachable path update preserve the picker")
+
+        setup.setSceneActive(false, isBackground: true)
+        try check(setup.choices == [joined, renamed] && setup.loadKey == selectedRoster,
+                  "An inactive scene keeps the verified picker and selected group")
+        setup.setSceneActive(true)
+        setup.updateChoices(recheck: true)
+        try await waitFor("One background check per group") { cached.allSatisfy { authorization.calls(for: $0) == 2 } }
+        try check(setup.choices == [joined, renamed] && setup.loadKey == selectedRoster,
+                  "A background check keeps verified choices and the selected roster in place")
+        authorization.reject(owned, with: CKError(.networkUnavailable))
+        authorization.reject(joined, with: GroupRosterError.accessLost)
+        authorization.allow(readOnly, role: .reader)
+        try await waitFor("Background checks finish") { !setup.isCheckingChoices }
+        try check(setup.choices == [renamed] && setup.selectedScope == nil && setup.choicesIssue != nil &&
+                  cached.allSatisfy { authorization.calls(for: $0) == 2 },
+                  "An inconclusive check keeps the prior choice and confirmed access loss removes the selected group")
+
+        let transport = ChoiceAuthorization(account: account)
+        let interrupted = GroupGameSetup(groups: model, authorize: { group, _ in try await transport.check(group) })
+        interrupted.setSceneActive(true)
+        interrupted.setPickerActive(true)
+        try await waitFor("First path checks are in flight") { cached.allSatisfy { transport.calls(for: $0) == 1 } }
+        model.updateDiscoveryPath(available: false)
+        interrupted.updateChoices()
+        try check(model.gameCreationSession == nil && interrupted.choices.isEmpty && model.groups.contains(renamed),
+                  "Going offline invalidates picker eligibility while keeping the saved group")
+        model.updateDiscoveryPath(available: true)
+        interrupted.updateChoices()
+        try await waitFor("The new path launches fresh checks") { cached.allSatisfy { transport.calls(for: $0) == 2 } }
+        transport.allow(owned, role: .reader, latest: true)
+        transport.allow(joined, role: .editor, latest: true)
+        transport.allow(readOnly, role: .reader, latest: true)
+        try await waitFor("New path checks finish") { !interrupted.isCheckingChoices }
+        transport.allow(owned, role: .owner)
+        transport.allow(joined, role: .editor)
+        transport.allow(readOnly, role: .editor)
+        try await waitFor("Old path replies return after their replacements") { transport.completed == 6 }
+        try check(interrupted.choices == [joined], "Late checks cannot overwrite current eligibility")
+
+        interrupted.updateChoices(recheck: true)
+        try await waitFor("Account-change checks are in flight") { cached.allSatisfy { transport.calls(for: $0) == 3 } }
+        model.prepareForAccountRefresh()
+        interrupted.updateChoices()
+        try check(model.gameCreationSession == nil && interrupted.choices.isEmpty && model.groups.contains(joined),
+                  "An account change immediately hides the previous account’s eligible groups")
+        for group in cached { transport.allow(group, role: .editor) }
+        try await waitFor("Old account replies return") { transport.completed == 9 }
+        try check(interrupted.choices.isEmpty, "Late account replies cannot restore picker access")
+    }
+
+    private final class ChoiceAuthorization {
+        private let account: String
+        private var counts: [GroupSummary.Scope: Int] = [:]
+        private var pending: [GroupSummary.Scope: [CheckedContinuation<GroupRosterAccess, Error>]] = [:]
+        private(set) var completed = 0
+
+        init(account: String) { self.account = account }
+
+        func calls(for group: GroupSummary) -> Int { counts[group.scope, default: 0] }
+
+        func check(_ group: GroupSummary) async throws -> GroupRosterAccess {
+            counts[group.scope, default: 0] += 1
+            defer { completed += 1 }
+            return try await withCheckedThrowingContinuation { pending[group.scope, default: []].append($0) }
+        }
+
+        func allow(_ group: GroupSummary, role: GroupRosterAccess.Role, latest: Bool = false) {
+            let access = GroupRosterAccess(role: role, groupID: group.id, account: account)
+            if latest {
+                pending[group.scope]?.popLast()?.resume(returning: access)
+            } else {
+                pending[group.scope]?.removeFirst().resume(returning: access)
+            }
+        }
+
+        func reject(_ group: GroupSummary, with error: Error) {
+            pending[group.scope]?.removeFirst().resume(throwing: error)
+        }
+    }
+
+    private static func waitFor(_ message: String, until ready: () -> Bool) async throws {
+        for _ in 0..<1_000 {
+            if ready() { return }
+            await Task.yield()
+        }
+        throw Failure(message: message)
     }
 
     private static func rosterCacheChecks(directory: URL, group: GroupSummary, otherGroup: GroupSummary) async throws {

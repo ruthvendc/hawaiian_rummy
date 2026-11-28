@@ -89,6 +89,7 @@ private struct ResumableGroupGamesView: View {
     private struct LoadKey: Equatable {
         let account: String?
         let scopes: Set<GroupSummary.Scope>
+        let journal: UUID
     }
 
     let model: GroupsModel
@@ -104,7 +105,7 @@ private struct ResumableGroupGamesView: View {
             } else if loadedAccount != model.scoringAccount {
                 ProgressView("Loading saved games…")
             } else if loadFailed {
-                Text("Couldn’t open saved scoring on this iPhone.")
+                Text("Couldn’t open saved scoring on this device.")
             } else if visible.isEmpty {
                 Text("No group games saved for offline scoring.")
             } else {
@@ -122,7 +123,8 @@ private struct ResumableGroupGamesView: View {
             }
         }
         .navigationTitle("Resume Group Game")
-        .task(id: LoadKey(account: model.scoringAccount, scopes: Set(model.groups.map(\.scope)))) { load() }
+        .task(id: LoadKey(account: model.scoringAccount, scopes: Set(model.groups.map(\.scope)),
+                          journal: model.gameSync.changeID)) { load() }
         .refreshable { load() }
         .onChange(of: visibilityTrace(visible), initial: true) { _, message in
             if let message { GroupAccountLaunchDiagnostic.activeTrace?.record(message) }
@@ -168,6 +170,13 @@ private struct GroupAccountDiagnosticView: View {
                 LabeledContent("Online Baseline", value: diagnostic.baselineStatus)
                 LabeledContent("Account Comparison", value: diagnostic.comparison)
                 LabeledContent("Groups Cache", value: diagnostic.cacheResult?.title ?? "Not checked yet")
+                Toggle("Pause Automatic Group Score Replay", isOn: Binding(
+                    get: { model.gameSync.automaticReplayPaused },
+                    set: { paused in
+                        model.gameSync.setAutomaticReplayPaused(paused)
+                        if !paused { model.requestGameSync() }
+                    }
+                ))
             }
             if diagnostic.mode != .off {
                 Section("Current Groups State") {

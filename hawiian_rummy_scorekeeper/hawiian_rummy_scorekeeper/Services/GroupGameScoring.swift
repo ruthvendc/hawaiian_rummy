@@ -38,10 +38,14 @@ final class GroupGameScoring {
     private let loadCandidates: () async throws -> [GroupGameScorekeeperCandidate]
     private let hasGroup: () -> Bool
     private let journal: () throws -> GroupGameJournal.Game
+    private let coordinator: GroupGameSyncCoordinator
+    private let makeSyncJob: (GroupGameJournal.Game) -> GroupGameSyncCoordinator.Job
+    private let requestSync: () -> Void
     private var saved: GroupGameJournal.Entry?
+    private var journalReadFailed = false
     private var showsLocalScorecard = false
     private var ownerPending: GroupGameOperation?
-    private var awaitingOwnerReadback = false
+    private(set) var awaitingOwnerReadback = false
     private var accessLost = false
     private var isFresh = false
 
@@ -61,12 +65,24 @@ final class GroupGameScoring {
         load: @escaping () async throws -> Detail,
         perform: @escaping (GroupGameOperation) async throws -> GroupGameReceipt,
         journal: @escaping () throws -> GroupGameJournal.Game,
+        coordinator: GroupGameSyncCoordinator? = nil,
+        receipt: @escaping (GroupGameOperation) async throws -> GroupGameReceipt? = { _ in nil },
+        makeSyncJob: ((GroupGameJournal.Game) -> GroupGameSyncCoordinator.Job)? = nil,
+        requestSync: @escaping () -> Void = {},
         loadCandidates: @escaping () async throws -> [GroupGameScorekeeperCandidate] = { [] }
     ) {
         self.hasGroup = hasGroup
         self.load = load
         self.perform = perform
         self.journal = journal
+        self.coordinator = coordinator ?? GroupGameSyncCoordinator()
+        self.makeSyncJob = makeSyncJob ?? { game in
+            .init(journal: game, isCurrent: hasGroup, load: {
+                let detail = try await load()
+                return (detail.game, detail.access)
+            }, receipt: receipt, submit: perform)
+        }
+        self.requestSync = requestSync
         self.loadCandidates = loadCandidates
     }
 
@@ -76,7 +92,7 @@ final class GroupGameScoring {
         let hasGroup = {
             account != nil && groups.scoringAccount == account && groups.containsGroup(group)
         }
-        self.init(hasGroup: hasGroup) {
+        self.init(hasGroup: hasGroup, load: {
             guard hasGroup() else { throw GroupRepositoryError.accountChanged }
             return try await groups.withSharedGroup(group, session: groups.accountGeneration) { repository, account in
                 let (game, access) = try await repository.games(for: group, account: account).loadWithAccess(route.gameID)
@@ -84,19 +100,20 @@ final class GroupGameScoring {
                 let name = access.isScorekeeper(key) ? "You" : await repository.gameScorekeeperNames(for: group, account: account)[key]
                 return Detail(game: game, access: access, scorekeeperName: name)
             }
-        } perform: { operation in
+        }, perform: { operation in
             guard hasGroup() else { throw GroupRepositoryError.accountChanged }
             return try await groups.withSharedGroup(group, session: groups.accountGeneration) { repository, account in
                 try await repository.games(for: group, account: account).perform(operation)
             }
-        } journal: {
+        }, journal: {
             try groups.gameJournal(for: route, account: account)
-        } loadCandidates: {
+        }, coordinator: groups.gameSync, makeSyncJob: groups.gameSyncJob(for:), requestSync: groups.requestGameSync,
+        loadCandidates: {
             guard hasGroup() else { throw GroupRepositoryError.accountChanged }
             return try await groups.withSharedGroup(group, session: groups.accountGeneration) { repository, account in
                 try await repository.gameScorekeeperCandidates(for: group, account: account)
             }
-        }
+        })
     }
 
     var canView: Bool { !accessLost && hasGroup() }
@@ -123,14 +140,18 @@ final class GroupGameScoring {
         guard let head = saved?.operations.first, head.state == .pendingConfirmation else { return nil }
         return head.request
     }
-    var canRetry: Bool { canView && online && !isBusy && pending != nil }
+    var hasRetryRequest: Bool { ownerPending != nil || (saved?.operations.isEmpty == false && saved?.needsReview == false) }
+    var canRetry: Bool {
+        canView && online && !isBusy && hasRetryRequest && saved.map { !coordinator.isRunning($0.scope) } != false
+    }
     var awaitingReadback: Bool {
         if awaitingOwnerReadback { return true }
         if case .synced = saved?.operations.first?.state { return true }
         return false
     }
     var syncStatus: String? {
-        if let saved { return saved.syncStatus }
+        guard !journalReadFailed else { return nil }
+        if let saved { return coordinator.status(for: saved) }
         return detail == nil ? nil : "Synced"
     }
     var draftNeedsReview: Bool {
@@ -153,6 +174,11 @@ final class GroupGameScoring {
         await reload()
     }
 
+    func journalDidChange() {
+        guard canView, !isBusy else { return }
+        restoreJournal()
+    }
+
     func discardInaccessibleGame() {
         if detail != nil || saved != nil {
             GroupAccountLaunchDiagnostic.activeTrace?.record("Open scorecard cleared from memory · \(accessLost ? "access lost reported" : "verified account or cached group scope unavailable")")
@@ -160,6 +186,7 @@ final class GroupGameScoring {
         detail = nil
         draft = nil
         saved = nil
+        journalReadFailed = false
         showsLocalScorecard = false
         ownerPending = nil
         loadIssue = nil
@@ -229,24 +256,18 @@ final class GroupGameScoring {
     }
 
     func retry() async {
-        guard canRetry, let pending else { return }
-        if ownerPending != nil {
-            await sendManagement(pending)
+        guard canRetry else { return }
+        if let ownerPending {
+            await sendManagement(ownerPending)
         } else {
             do {
                 let local = try journal()
-                let current = try local.load()
-                guard let head = current?.operations.first,
-                      head.request.id == pending.id, head.state == .pendingConfirmation else {
-                    await refresh()
-                    return
-                }
                 isSubmitting = true
                 changeIssue = nil
                 defer { isSubmitting = false }
-                await sendScore(head.request, in: local)
+                await synchronize(local, oneOperation: false)
             } catch {
-                changeIssue = "Couldn’t open saved scoring on this iPhone."
+                changeIssue = "Couldn’t open saved scoring on this device."
             }
         }
     }
@@ -275,40 +296,29 @@ final class GroupGameScoring {
             let entry = try local.append(action, editID: version.local, submitImmediately: submitImmediately)
             if case .saveHand = action { draft = nil }
             try showLocal(entry)
-            if let operation = entry.operations.last, operation.state == .pendingConfirmation {
+            coordinator.journalChanged()
+            if entry.operations.last?.state == .pendingConfirmation {
                 isFresh = false
-                await sendScore(operation.request, in: local)
+                await synchronize(local, oneOperation: true)
+            } else {
+                requestSync()
             }
         } catch GroupGameJournalError.staleEditor {
             restoreJournal()
             changeIssue = GroupGameJournalError.staleEditor.localizedDescription
         } catch {
-            changeIssue = "Couldn’t save the change on this iPhone. Try again."
+            changeIssue = "Couldn’t save the change on this device. Try again."
         }
     }
 
-    private func sendScore(_ operation: GroupGameOperation, in local: GroupGameJournal.Game) async {
-        do {
-            let receipt = try await perform(operation)
-            do {
-                saved = try local.acknowledge(receipt)
-            } catch {
-                changeIssue = "CloudKit confirmed the change, but this iPhone couldn’t update the journal. Retry to check the same request."
-                return
-            }
-            guard canView else { discardInaccessibleGame(); return }
-            await reload()
-        } catch {
-            if Self.isDefinitiveRejection(error) {
-                let hide = Self.hidesLocalGame(error)
-                flagLocalChange(in: local, operationID: operation.id, hide: hide)
-                changeIssue = GroupsModel.message(for: error)
-                guard handleAccess(error) else { return }
-                if (error as? GroupGameError) == .gameDeleted { markDeleted() } else { await reload() }
-            } else if handleAccess(error) {
-                changeIssue = "Couldn’t confirm the change. Retry to check the same request."
-            }
-        }
+    private func synchronize(_ local: GroupGameJournal.Game, oneOperation: Bool) async {
+        let version = saved?.confirmed.header.version
+        await coordinator.run(makeSyncJob(local), oneOperation: oneOperation)
+        guard canView else { discardInaccessibleGame(); return }
+        restoreJournal()
+        if saved?.confirmed.header.version != version, saved?.needsReview == false { isFresh = online }
+        if saved?.needsReview == true { await reload() }
+        requestSync()
     }
 
     private func manage(_ action: GroupGameOperation.Action, from version: GroupGameVersion) async {
@@ -360,7 +370,9 @@ final class GroupGameScoring {
     private func restoreJournal() {
         do {
             saved = try journal().load()
-            if let saved, saved.canResume {
+            journalReadFailed = false
+            if let saved, saved.canResume || (saved.operations.isEmpty &&
+                (showsLocalScorecard || (detail != nil && saved.confirmed.header.status == .completed))) {
                 let version = saved.confirmed.header.version
                 let displayed = detail?.game.header.version
                 if !hasLiveSnapshot || version == displayed || version.revision > (displayed?.revision ?? 0) {
@@ -374,8 +386,9 @@ final class GroupGameScoring {
                 showsLocalScorecard = false
             }
         } catch {
+            journalReadFailed = true
             showsLocalScorecard = false
-            loadIssue = "Couldn’t open saved scoring on this iPhone."
+            loadIssue = "Couldn’t open saved scoring on this device."
         }
     }
 
@@ -403,13 +416,18 @@ final class GroupGameScoring {
             awaitingOwnerReadback = false
             do {
                 guard let local else { throw GroupGameJournalError.unavailable }
+                let previousEditID = saved?.editID
                 saved = try local.recordConfirmed(loaded.game, access: loaded.access)
-                if let saved, saved.canResume, !saved.needsReview,
-                   saved.confirmed.header.version == loaded.game.header.version {
+                journalReadFailed = false
+                if saved?.editID != previousEditID { coordinator.journalChanged() }
+                if let saved, !saved.needsReview,
+                   saved.confirmed.header.version.revision >= loaded.game.header.version.revision,
+                   saved.canResume || saved.confirmed.header.version != loaded.game.header.version {
                     try showLocal(saved)
                 }
             } catch {
-                loadIssue = "Couldn’t save this scorecard on this iPhone."
+                journalReadFailed = true
+                loadIssue = "Couldn’t save this scorecard on this device."
             }
         } catch is CancellationError {
             return
@@ -433,24 +451,16 @@ final class GroupGameScoring {
     private func flagLocalChange(in local: GroupGameJournal.Game?, operationID: UUID? = nil, hide: Bool = false) {
         guard let local else { return }
         do {
+            // Replay owns classification for pending work while its CloudKit request is in flight.
+            guard !coordinator.isRunning(local.scope) else { return }
             saved = try local.flagForReview(operationID: operationID, hide: hide)
+            coordinator.journalChanged()
             if let saved { GroupAccountLaunchDiagnostic.activeTrace?.recordJournal(saved, outcome: "after access or game-state error") }
         } catch {
             GroupAccountLaunchDiagnostic.activeTrace?.record("Couldn’t record journal review or eligibility after a game error")
             loadIssue = "Couldn’t update the local scoring journal."
         }
         showsLocalScorecard = false
-    }
-
-    private static func isDefinitiveRejection(_ error: Error) -> Bool {
-        switch error {
-        case GroupGameError.staleGame, GroupGameError.gameDeleted, GroupGameError.gameNotFound,
-             GroupGameError.notScorekeeper, GroupGameError.invalidTransition, GroupGameError.invalidScores,
-             GroupGameError.reusedOperation, GroupRosterError.notAuthorized, GroupRosterError.accessLost:
-            true
-        default:
-            false
-        }
     }
 
     private static func hidesLocalGame(_ error: Error) -> Bool {

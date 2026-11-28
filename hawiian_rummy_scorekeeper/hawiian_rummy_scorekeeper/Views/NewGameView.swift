@@ -86,10 +86,7 @@ struct NewGameView: View {
                 }
             }
             #if DEBUG
-            .interactiveDismissDisabled(groupSetup.isSaving)
-            .onChange(of: groupSetup.groups.account) { previous, _ in
-                if previous != nil { groupSetup.accountChanged() }
-            }
+            .modifier(GroupGameSetupLifecycle(setup: groupSetup, showsGroups: scope == .group))
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

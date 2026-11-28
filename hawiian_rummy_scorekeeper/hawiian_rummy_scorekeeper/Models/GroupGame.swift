@@ -208,5 +208,10 @@ struct GroupGameReceipt: Equatable {
     let operationID: UUID
     let gameID: UUID
     let revision: Int
+    var committedVersion: GroupGameVersion? = nil
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.operationID == rhs.operationID && lhs.gameID == rhs.gameID && lhs.revision == rhs.revision
+    }
 }
 #endif

@@ -1,5 +1,6 @@
 import CloudKit
 import Foundation
+import SwiftData
 
 @main
 struct GroupGameChecks {
@@ -8,6 +9,12 @@ struct GroupGameChecks {
         try await scoringSession()
         try await scoringProgression()
         try await offlineJournal()
+        try await syncReplayAndRecovery()
+        try await syncReservationAndThrottling()
+        try await syncWakesWhenCooldownExpiresDuringScan()
+        try await syncHonorsRetryAfterFailedDeadlineSave()
+        try await syncIsolatesUnreadableJournalRows()
+        try await syncStopsOnConflicts()
         try await ownerReassignment()
         try await ownerCancellation()
         try await ownerDeletion()
@@ -99,6 +106,7 @@ struct GroupGameChecks {
         defer { try? FileManager.default.removeItem(at: directory) }
         let local = try journalGame(in: directory, fixture: fixture, gameID: create.gameID)
         let scoring = GroupGameScoring(hasGroup: { true }, load: {
+            if revoked { throw GroupRosterError.accessLost }
             if failLoad { throw CKError(.networkUnavailable) }
             let game = try await member.load(create.gameID)
             return .init(game: game, access: access, scorekeeperName: "You")
@@ -111,7 +119,7 @@ struct GroupGameChecks {
             let receipt = try await authorized.perform(operation)
             if loseResponse { throw CKError(.networkFailure) }
             return receipt
-        }, journal: { local })
+        }, journal: { local }, receipt: member.receipt(for:))
         scoring.online = true
         await scoring.refresh()
         guard let original = scoring.detail?.game else { throw Failure("No initial scoring snapshot") }
@@ -156,11 +164,11 @@ struct GroupGameChecks {
         await scoring.retry()
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
-        try check(try encoder.encode(submitted.last) == encoder.encode(pending) && fixture.transport.commits == 3 &&
+        try check(try encoder.encode(submitted.last) == encoder.encode(pending) && submitted.count == 1 && fixture.transport.commits == 3 &&
                   scoring.pending == nil && scoring.draft == nil && scoring.awaitingReadback,
                   "Retry replays the exact operation and a failed readback is distinguished from a failed write")
         failLoad = false
-        await scoring.refresh()
+        await scoring.retry()
         try check(scoring.detail?.game.standings().map(\.total) == [9, 10] && scoring.canScore &&
                   !scoring.awaitingReadback, "A successful refresh displays the acknowledged scores")
 
@@ -378,7 +386,7 @@ struct GroupGameChecks {
         let resumed = GroupGameScoring(hasGroup: { true }, load: {
             let (game, access) = try await games.loadWithAccess(create.gameID)
             return .init(game: game, access: access, scorekeeperName: "You")
-        }, perform: games.perform, journal: { reopened })
+        }, perform: games.perform, journal: { reopened }, receipt: games.receipt(for:))
         resumed.online = true
         await resumed.refresh()
         try check(resumed.detail?.game.header.completedAt != nil && !resumed.canScore && resumed.canRetry &&
@@ -517,6 +525,7 @@ struct GroupGameChecks {
         forceOffline = false
         _ = try await games.perform(change(cloud, .saveHand(round: 1, hand: scored(1, points: 11, cloud))))
         await resumed.refresh()
+        await resumed.retry()
         try check(try local.load()?.operations.map(\.request.id) == storedIDs && local.load()?.confirmed == cloud &&
                   local.load()?.needsReview == true && resumed.detail?.game.standings().map(\.total) == [11, 11] &&
                   !resumed.canScore && uploads.isEmpty,
@@ -526,6 +535,369 @@ struct GroupGameChecks {
         try check(try local.load()?.operations.map(\.request.id) == storedIDs && local.load()?.canResume == false &&
                   resumed.isDeleted && resumed.detail == nil && uploads.isEmpty,
                   "Deleting the shared game hides the scorecard and preserves offline work without recreating the game")
+    }
+
+    private static func syncReplayAndRecovery() async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        let actions = (1...7).map { GroupGameOperation.Action.saveHand(round: 1, hand: scored($0, points: 3, sample.base)) } +
+            [.saveHand(round: 1, hand: scored(1, points: 9, sample.base)), .startNextRound,
+             .saveHand(round: 2, hand: scored(1, points: 4, sample.base)), .complete]
+        let old = try sample.queue(actions, in: journal)
+        let v1Payload = try JSONEncoder().encode(old)
+        let keys = try JSONSerialization.jsonObject(with: v1Payload) as? [String: Any]
+        let serializedOperations = keys?["operations"] as? [[String: Any]]
+        try check(keys?["formatVersion"] as? Int == 1 && keys?["retryNotBefore"] == nil && keys?["replayBlocked"] == nil &&
+                  serializedOperations?.allSatisfy { $0["committedVersion"] == nil } == true,
+                  "Increment 1 payloads omit the optional replay metadata")
+        let reopened = try sample.open()
+        try check(try reopened.load()?.operations.map(\.request.id) == old.operations.map(\.request.id),
+                  "Existing version-1 disk rows retain every operation UUID")
+
+        var sent: [GroupGameOperation] = []
+        var loseReply = true
+        func send(_ request: GroupGameOperation) async throws -> GroupGameReceipt {
+            let live = try await sample.member.load(sample.gameID)
+            try check(request.expectedVersion == live.header.version, "Replay must chain the exact server-issued version")
+            sent.append(request)
+            let receipt = try await sample.member.perform(request)
+            if loseReply { loseReply = false; throw CKError(.networkFailure) }
+            return receipt
+        }
+        sample.failNextSave = true
+        await GroupGameSyncCoordinator().run(sample.job(reopened, send: send))
+        try check(try sent.isEmpty && reopened.load()?.operations.first?.state == .pendingSync,
+                  "A failed preparation save sends nothing")
+        await GroupGameSyncCoordinator().run(sample.job(reopened, send: send))
+        let frozen = try require(reopened.load()?.operations.first, "A lost reply leaves a frozen request")
+        try check(frozen.state == .pendingConfirmation && sample.fixture.transport.commits == 2 && sent.count == 1,
+                  "A committed write with no response remains pending confirmation")
+        let originalReceiptRecord = sample.fixture.transport.records[sample.member.receiptID(for: frozen.request)]
+        let fingerprint = originalReceiptRecord?.record["fingerprint"] as? String
+        try check(fingerprint != nil, "The server stored a fingerprint for the original request")
+
+        let afterTermination = try sample.open()
+        await GroupGameSyncCoordinator().run(sample.job(afterTermination, load: {
+            sample.failNextSave = true
+            return try await sample.member.loadWithAccess(sample.gameID)
+        }, send: send))
+        let acknowledged = try require(afterTermination.load(), "Receipt survives checkpoint failure")
+        try check(acknowledged.operations.first?.state == .synced(revision: 2) &&
+                  acknowledged.syncStatus == "Refreshing shared scores" && acknowledged.operations.count == actions.count && sent.count == 1,
+                  "Receipt recovery neither resends the head nor advances after checkpoint persistence fails")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        try check(try encoder.encode(acknowledged.operations.first?.request) == encoder.encode(frozen.request),
+                  "The originally prepared request, including its version, survives reopening")
+
+        let finalJournal = try sample.open()
+        await GroupGameSyncCoordinator().run(sample.job(finalJournal, send: send))
+        let final = try require(finalJournal.load(), "Replay saves the final authoritative checkpoint")
+        let live = try await sample.member.load(sample.gameID)
+        try check(final.operations.isEmpty && final.syncStatus == "Synced" && final.confirmed == live &&
+                  live.header.status == .completed && live.standings().map(\.total) == [31, 31] &&
+                  sent.map(\.id) == old.operations.map(\.request.id) && sent.map(\.action) == actions &&
+                  sample.fixture.transport.commits == actions.count + 1 &&
+                  fingerprint == sample.fixture.transport.records[sample.member.receiptID(for: frozen.request)]?.record["fingerprint"] as? String,
+                  "Ordered replay keeps exact payloads and UUIDs through correction, round advance, and completion")
+    }
+
+    private static func syncReservationAndThrottling() async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        let queued = try sample.queue([.saveHand(round: 1, hand: scored(1, points: 5, sample.base))], in: journal)
+        let controller = GroupGameSyncCoordinator()
+        var release: CheckedContinuation<Void, Never>?
+        var started = false
+        let job = sample.job(journal, send: { request in
+            await withCheckedContinuation { continuation in
+                release = continuation
+                started = true
+            }
+            return try await sample.member.perform(request)
+        })
+        controller.schedule { [job] }
+        for _ in 0..<1000 where !started { await Task.yield() }
+        try check(started, "The automatic worker reserved the journal and reached submission")
+        controller.schedule { [job] }
+        await controller.run(job)
+        await controller.run(job, automatic: true)
+        release?.resume()
+        for _ in 0..<1000 where controller.isRunning(journal.scope) { await Task.yield() }
+        try check(try sample.fixture.transport.commits == 2 && journal.load()?.operations.isEmpty == true,
+                  "Manual retry and multiple triggers share a single reservation")
+
+        let live = try require(journal.load(), "Read current checkpoint")
+        let second = try journal.append(.saveHand(round: 1, hand: scored(2, points: 7, sample.base)),
+                                        editID: live.editID, submitImmediately: false)
+        var nextAttempt = Date(timeIntervalSince1970: 10_000)
+        let throttled = GroupGameSyncCoordinator(now: { nextAttempt })
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        var attemptedBytes: Data?
+        var submissions = 0
+        await throttled.run(sample.job(journal, send: { request in
+            submissions += 1
+            attemptedBytes = try encoder.encode(request)
+            throw GroupAtomicWriteError.unconfirmed(CKError(.serviceUnavailable, userInfo: [CKErrorRetryAfterKey: 15.0]))
+        }))
+        let restart = try sample.open()
+        let retry = GroupGameSyncCoordinator(now: { nextAttempt })
+        let retryJob = sample.job(restart, send: { request in
+            submissions += 1
+            try check(try encoder.encode(request) == attemptedBytes, "Retry sends the exact same fingerprint input")
+            let result = try await sample.member.perform(request)
+            sample.current = false
+            return result
+        })
+        await retry.run(retryJob)
+        try check(try submissions == 1 && restart.load()?.retryNotBefore == nextAttempt.addingTimeInterval(15),
+                  "A CloudKit throttle deadline survives restart and blocks early manual retry")
+        nextAttempt.addTimeInterval(15)
+        await retry.run(retryJob)
+        try check(try submissions == 2 && restart.load()?.operations.first?.state == .pendingConfirmation &&
+                  restart.load()?.operations.first?.request.id == second.operations.first?.request.id &&
+                  second.operations.first?.request.id != queued.operations.first?.request.id,
+                  "A changed account session after commit fences acknowledgment and preserves the frozen request")
+        sample.current = true
+        await retry.run(sample.job(restart, send: { _ in throw Failure("Receipt recovery must not resubmit") }))
+        try check(try restart.load()?.operations.isEmpty == true && sample.fixture.transport.commits == 3,
+                  "The original account can recover its receipt after the session fence clears")
+
+        let checkpoint = try require(restart.load(), "Recover the latest checkpoint")
+        _ = try restart.append(.saveHand(round: 1, hand: scored(3, points: 12, sample.base)),
+                               editID: checkpoint.editID, submitImmediately: false)
+        await retry.run(sample.job(restart, send: { request in
+            let receipt = try await sample.member.perform(request)
+            sample.failNextSave = true
+            return receipt
+        }))
+        try check(try restart.load()?.operations.first?.state == .pendingConfirmation && sample.fixture.transport.commits == 4,
+                  "A disk failure saving the receipt leaves the submitted request intact")
+        let afterAckFailure = try sample.open()
+        await GroupGameSyncCoordinator().run(sample.job(afterAckFailure, send: { _ in throw Failure("A receipt already exists") }))
+        try check(try afterAckFailure.load()?.operations.isEmpty == true && sample.fixture.transport.commits == 4,
+                  "Recovery after receipt persistence fails does not duplicate the hand")
+    }
+
+    private static func syncWakesWhenCooldownExpiresDuringScan() async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        _ = try sample.queue([.saveHand(round: 1, hand: scored(1, points: 7, sample.base))], in: journal)
+        let deadline = Date(timeIntervalSince1970: 10_000)
+        try journal.deferRetry(until: deadline)
+        var time = deadline.addingTimeInterval(-1)
+        let coordinator = GroupGameSyncCoordinator(now: {
+            // The run sees a future deadline. The scan finishes at the deadline.
+            defer { time = deadline }
+            return time
+        })
+        var scans = 0
+        let job = sample.job(journal)
+        coordinator.schedule {
+            scans += 1
+            return [job]
+        }
+        for _ in 0..<1_000 {
+            if try journal.load()?.operations.isEmpty == true { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        try check(try scans == 2 && journal.load()?.operations.isEmpty == true && sample.fixture.transport.commits == 2,
+                  "An expired cooldown causes one automatic wake and one submission without another app event")
+    }
+
+    private static func syncHonorsRetryAfterFailedDeadlineSave() async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        _ = try sample.queue([.saveHand(round: 1, hand: scored(1, points: 7, sample.base))], in: journal)
+        var time = Date(timeIntervalSince1970: 10_000)
+        let coordinator = GroupGameSyncCoordinator(now: { time })
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        var requests: [Data] = []
+        let job = sample.job(journal, send: { request in
+            requests.append(try encoder.encode(request))
+            if requests.count == 1 {
+                sample.failNextSave = true
+                throw GroupAtomicWriteError.unconfirmed(CKError(.serviceUnavailable, userInfo: [CKErrorRetryAfterKey: 15.0]))
+            }
+            return try await sample.member.perform(request)
+        })
+
+        await coordinator.run(job)
+        let frozen = try require(journal.load(), "The prepared operation survives the failed cooldown save")
+        try check(requests.count == 1 && frozen.retryNotBefore == nil &&
+                  frozen.operations.first?.state == .pendingConfirmation, "The server cooldown exists only in memory")
+        time.addTimeInterval(14)
+        await coordinator.run(job, automatic: true)
+        await coordinator.run(job)
+        await coordinator.run(job, oneOperation: true)
+        try check(requests.count == 1 && sample.fixture.transport.commits == 1,
+                  "Automatic, manual, and immediate scoring honor the in-memory CloudKit deadline")
+        time.addTimeInterval(1)
+        await coordinator.run(job)
+        try check(try requests.count == 2 && Set(requests).count == 1 &&
+                  journal.load()?.operations.isEmpty == true && sample.fixture.transport.commits == 2,
+                  "Manual retry can submit the identical request at the deadline")
+    }
+
+    private static func syncIsolatesUnreadableJournalRows() async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        let action = GroupGameOperation.Action.saveHand(round: 1, hand: scored(1, points: 7, sample.base))
+        _ = try sample.queue([action], in: journal)
+        let other = GroupGameJournal.Game(store: journal.store, scope: .init(
+            namespace: .init(account: "other account", container: sample.scope.namespace.container,
+                             environment: sample.scope.namespace.environment),
+            route: .init(group: .init(id: sample.scope.groupID, zoneOwner: sample.scope.zoneOwner,
+                                      name: "Replay fixture", isOwner: sample.scope.isOwner), gameID: sample.gameID)
+        ))
+        let foreign = try sample.queue([action], in: other)
+
+        let schema = Schema([GroupGameJournalRecord.self])
+        let configuration = ModelConfiguration("GroupGameJournal", schema: schema,
+                                               url: sample.directory.appending(path: "journal.store"), cloudKitDatabase: .none)
+        let container = try ModelContainer(for: schema, configurations: configuration)
+        let context = ModelContext(container)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let namespace = GroupRoster.digest(String(decoding: try encoder.encode(sample.scope.namespace), as: UTF8.self))
+        let unreadable = ["damaged row": Data([0xFF]), "mismatched row": try encoder.encode(foreign)]
+        for (key, payload) in unreadable {
+            context.insert(GroupGameJournalRecord(key: key, namespace: namespace, payload: payload))
+        }
+        try context.save()
+
+        let reopened = try sample.open()
+        let coordinator = GroupGameSyncCoordinator()
+        var skipped = 0
+        coordinator.schedule {
+            try reopened.store.entries(in: sample.scope.namespace, onUnreadableEntry: { skipped += 1 })
+                .filter { !$0.operations.isEmpty && !$0.needsReview }
+                .map { sample.job(.init(store: reopened.store, scope: $0.scope)) }
+        }
+        for _ in 0..<1_000 {
+            if try reopened.load()?.operations.isEmpty == true { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        try check(try skipped == unreadable.count && reopened.load()?.operations.isEmpty == true &&
+                  sample.fixture.transport.commits == 2,
+                  "Replay skips undecodable and cross-account rows while syncing the valid row")
+        let records = try ModelContext(container).fetch(FetchDescriptor<GroupGameJournalRecord>())
+        let remaining = records.filter { unreadable[$0.key] != nil }
+        try check(try remaining.count == unreadable.count && remaining.allSatisfy { unreadable[$0.key] == $0.payload } &&
+                  other.load()?.operations.first?.request.id == foreign.operations.first?.request.id,
+                  "Unreadable rows keep their exact bytes and the other account’s operation remains pending")
+    }
+
+    private static func syncStopsOnConflicts() async throws {
+        for conflict in ["revision", "reassigned", "cancelled", "deleted", "revoked", "unknown authorization"] {
+            let sample = try await ReplayFixture()
+            defer { sample.cleanup() }
+            let journal = try sample.open()
+            let seeded = try sample.queue([.saveHand(round: 1, hand: scored(1, points: 1, sample.base))], in: journal)
+            let action: GroupGameOperation.Action? = switch conflict {
+            case "revision": .saveHand(round: 1, hand: scored(1, points: 9, sample.base))
+            case "reassigned": .reassignScorekeeper(participantKey: sample.fixture.scorekeeperKey("owner-participant"))
+            case "cancelled": .cancel
+            case "deleted": .delete
+            default: nil
+            }
+            if let action {
+                let writer = conflict == "revision" ? sample.member : sample.owner
+                _ = try await writer.perform(change(sample.base, action))
+            }
+            if conflict == "revoked" { sample.authorizeError = GroupRosterError.accessLost }
+            if conflict == "unknown authorization" { sample.authorizeError = CKError(.notAuthenticated) }
+            let before = sample.fixture.transport.commits
+            await GroupGameSyncCoordinator().run(sample.job(journal))
+            let held = try require(journal.load(), "Conflict must retain the journal")
+            try check(held.operations.first?.request.id == seeded.operations.first?.request.id && held.confirmed == sample.base &&
+                      held.needsReview == (conflict != "unknown authorization") && sample.fixture.transport.commits == before,
+                      "\(conflict) preserves pending scores and cannot upload against the live change")
+        }
+
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        let original = try sample.queue([.saveHand(round: 1, hand: scored(1, points: 3, sample.base)),
+                                         .saveHand(round: 1, hand: scored(2, points: 4, sample.base))], in: journal)
+        await GroupGameSyncCoordinator().run(sample.job(journal, send: { operation in
+            let receipt = try await sample.member.perform(operation)
+            let newer = try await sample.member.load(sample.gameID)
+            _ = try await sample.member.perform(change(newer, .saveHand(round: 1, hand: scored(2, points: 22, newer))))
+            return receipt
+        }))
+        let held = try require(journal.load(), "A newer snapshot after acknowledgment keeps the original base")
+        try check(held.needsReview && held.operations.map(\.request.id) == original.operations.map(\.request.id) &&
+                  held.operations.first?.state == .synced(revision: 2) && sample.fixture.transport.commits == 3,
+                  "A later writer between receipt and readback stops the suffix without discarding it")
+    }
+
+    private final class ReplayFixture {
+        let fixture = Fixture()
+        let directory: URL
+        let gameID: UUID
+        let scope: GroupGameJournal.Scope
+        let base: GroupGameSnapshot
+        let owner: GroupGameStore
+        var current = true
+        var failNextSave = false
+        var authorizeError: Error?
+        private let access: GroupRosterAccess
+        lazy var member = fixture.games { [weak self] in
+            guard let self else { throw Failure("Replay fixture released") }
+            if let authorizeError { throw authorizeError }
+            return access
+        }
+
+        init() async throws {
+            directory = try temporaryJournalDirectory()
+            let create = fixture.creation()
+            gameID = create.gameID
+            owner = fixture.games(.owner, account: "owner", participantID: "owner-participant")
+            access = GroupRosterAccess(role: .editor, groupID: fixture.id, account: "member")
+            let namespace = GroupGameJournal.Namespace(account: "member", container: "verification", environment: "Development")
+            let group = GroupSummary(id: fixture.id, zoneOwner: "owner", name: "Replay fixture", isOwner: false)
+            scope = .init(namespace: namespace, route: .init(group: group, gameID: gameID))
+            let store = fixture.games(.editor, account: "member")
+            _ = try await store.perform(create)
+            base = try await store.load(gameID)
+        }
+
+        func open() throws -> GroupGameJournal.Game {
+            let store = try GroupGameJournal(url: directory.appending(path: "journal.store")) { [weak self] context in
+                if self?.failNextSave == true {
+                    self?.failNextSave = false
+                    throw Failure("Injected disk save failure")
+                }
+                try context.save()
+            }
+            return .init(store: store, scope: scope)
+        }
+
+        func queue(_ actions: [GroupGameOperation.Action], in journal: GroupGameJournal.Game) throws -> GroupGameJournal.Entry {
+            var entry = try require(journal.recordConfirmed(base, access: access), "Seed the replay journal")
+            for action in actions {
+                entry = try journal.append(action, editID: entry.editID, submitImmediately: false)
+            }
+            return entry
+        }
+
+        func job(_ journal: GroupGameJournal.Game,
+                 load: (() async throws -> (game: GroupGameSnapshot, access: GroupRosterAccess))? = nil,
+                 send: ((GroupGameOperation) async throws -> GroupGameReceipt)? = nil) -> GroupGameSyncCoordinator.Job {
+            .init(journal: journal, isCurrent: { self.current },
+                  load: load ?? { try await self.member.loadWithAccess(self.gameID) },
+                  receipt: member.receipt(for:), submit: send ?? member.perform)
+        }
+
+        func cleanup() { try? FileManager.default.removeItem(at: directory) }
     }
 
     private static func temporaryJournalDirectory() throws -> URL {
@@ -799,6 +1171,11 @@ struct GroupGameChecks {
 
     private static func check(_ condition: Bool, _ message: String) throws {
         guard condition else { throw Failure(message) }
+    }
+
+    private static func require<T>(_ value: T?, _ message: String) throws -> T {
+        guard let value else { throw Failure(message) }
+        return value
     }
 
     private static func expect<Issue: Error & Equatable>(
