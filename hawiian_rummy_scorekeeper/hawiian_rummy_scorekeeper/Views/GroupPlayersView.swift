@@ -6,6 +6,7 @@ import SwiftUI
 struct GroupPlayersView: View {
     let group: GroupSummary
     let model: GroupsModel
+    @State private var viewingAccount: String?
     @Environment(\.scenePhase) private var scenePhase
     @State private var hasConnection: Bool?
     @State private var loaded: GroupRosterContents?
@@ -23,7 +24,7 @@ struct GroupPlayersView: View {
     @State private var showingPersonalCopy = false
 
     private var saved: CachedGroupRoster? { model.cachedRoster(for: group) }
-    private var canConnect: Bool { scenePhase == .active && hasConnection == true }
+    private var canConnect: Bool { canView && scenePhase == .active && hasConnection == true }
     private var live: GroupRosterContents? {
         guard canConnect, loadedSession == model.accountGeneration, saved != nil else { return nil }
         return loaded
@@ -34,28 +35,42 @@ struct GroupPlayersView: View {
         RefreshContext(canConnect: canConnect, session: model.accountGeneration)
     }
 
+    init(group: GroupSummary, model: GroupsModel) {
+        self.group = group
+        self.model = model
+        _viewingAccount = State(initialValue: model.account)
+    }
+
+    private var canView: Bool {
+        viewingAccount != nil && viewingAccount == model.account && model.containsGroup(group)
+    }
+
     var body: some View {
         List {
-            Section {
-                SectionIntroCard(title: group.name, subtitle: "Group players", icon: "person.2.fill")
-                    .listRowBackground(Color.clear)
-            }
-            if live?.access.canAdd == true || !addName.isEmpty { addSection }
-            statusSection
-            if let saved {
-                Section("Active Players") {
-                    let active = saved.players.filter { !$0.isRetired }
-                    if active.isEmpty { Text("No active players").foregroundStyle(.secondary) }
-                    ForEach(active) { playerRow($0) }
+            if canView {
+                Section {
+                    SectionIntroCard(title: group.name, subtitle: "Group players", icon: "person.2.fill")
+                        .listRowBackground(Color.clear)
                 }
-                let retired = saved.players.filter(\.isRetired)
-                if !retired.isEmpty {
-                    Section {
-                        DisclosureGroup("Retired Players", isExpanded: $showingRetired) {
-                            ForEach(retired) { playerRow($0) }
+                if live?.access.canAdd == true || !addName.isEmpty { addSection }
+                statusSection
+                if let saved {
+                    Section("Active Players") {
+                        let active = saved.players.filter { !$0.isRetired }
+                        if active.isEmpty { Text("No active players").foregroundStyle(.secondary) }
+                        ForEach(active) { playerRow($0) }
+                    }
+                    let retired = saved.players.filter(\.isRetired)
+                    if !retired.isEmpty {
+                        Section {
+                            DisclosureGroup("Retired Players", isExpanded: $showingRetired) {
+                                ForEach(retired) { playerRow($0) }
+                            }
                         }
                     }
                 }
+            } else {
+                ContentUnavailableView("Group Unavailable", systemImage: "person.3")
             }
         }
         .scrollContentBackground(.hidden)
@@ -75,20 +90,30 @@ struct GroupPlayersView: View {
         .task(id: refreshContext) {
             await reload()
         }
+        .onChange(of: canView) { _, allowed in
+            if !allowed {
+                loaded = nil
+                renaming = nil
+                retiring = nil
+                showingPersonalCopy = false
+            }
+        }
         .sheet(item: $renaming) { original in
-            renameForm(original)
+            if canView { renameForm(original) }
         }
         .sheet(isPresented: $showingPersonalCopy, onDismiss: { actionIssue = nil }) {
-            GroupPersonalPlayerCopyView(
-                canCopy: canAdd, isSaving: isSaving, issue: actionIssue,
-                conflict: { name, id in nameConflict(name, excluding: id) },
-                copy: { draft in
-                    await perform(.add(draft)) { showingPersonalCopy = false }
-                }
-            )
+            if canView {
+                GroupPersonalPlayerCopyView(
+                    canCopy: canAdd, isSaving: isSaving, issue: actionIssue,
+                    conflict: { name, id in nameConflict(name, excluding: id) },
+                    copy: { draft in
+                        await perform(.add(draft)) { showingPersonalCopy = false }
+                    }
+                )
+            }
         }
         .alert("Retire player?", isPresented: Binding(
-            get: { retiring != nil },
+            get: { canView && retiring != nil },
             set: { if !$0 { retiring = nil } }
         ), presenting: retiring) { player in
             Button("Retire", role: .destructive) {
@@ -97,7 +122,7 @@ struct GroupPlayersView: View {
             .disabled(live?.access.role != .owner || isSaving)
             Button("Cancel", role: .cancel) {}
         } message: { player in
-            Text("\(player.displayName) will move to Retired Players. Their name stays reserved.")
+            if canView { Text("\(player.displayName) will move to Retired Players. Their name stays reserved.") }
         }
     }
 

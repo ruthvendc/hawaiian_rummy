@@ -15,6 +15,7 @@ struct GroupGameChecks {
         try await syncHonorsRetryAfterFailedDeadlineSave()
         try await syncIsolatesUnreadableJournalRows()
         try await syncStopsOnConflicts()
+        try await conflictReviewChecks()
         try await ownerReassignment()
         try await ownerCancellation()
         try await ownerDeletion()
@@ -440,7 +441,7 @@ struct GroupGameChecks {
             let scoring = makeScoring(local)
             scoring.online = true
             await scoring.refresh()
-            try check(scoring.canScore && (try local.load()?.confirmed) == cloud,
+            try check(scoring.canScore && scoring.canPresentOrdinaryGame && (try local.load()?.confirmed) == cloud,
                       "An authorized live game seeds the local journal")
             scoring.online = false
 
@@ -500,7 +501,7 @@ struct GroupGameChecks {
         try check(!resumed.canView && resumed.detail == nil, "Unverified identity cannot open a journal")
         verified = true
         await resumed.refresh()
-        try check(try local.load()?.operations.map(\.request.id) == storedIDs &&
+        try check(try local.load()?.operations.map(\.request.id) == storedIDs && resumed.canPresentOrdinaryGame &&
                   resumed.detail?.game.header.status == .completed && resumed.detail?.game.rounds.map(\.hands.count) == [7, 1] &&
                   resumed.detail?.game.standings().map(\.total) == [28, 28] && !resumed.canScore && uploads.isEmpty,
                   "An offline reopen restores exact queued IDs, corrected totals, and partial-round completion")
@@ -839,7 +840,7 @@ struct GroupGameChecks {
                   "A later writer between receipt and readback stops the suffix without discarding it")
     }
 
-    private final class ReplayFixture {
+    final class ReplayFixture {
         let fixture = Fixture()
         let directory: URL
         let gameID: UUID
@@ -848,6 +849,7 @@ struct GroupGameChecks {
         let owner: GroupGameStore
         var current = true
         var failNextSave = false
+        private(set) var journalSaves = 0
         var authorizeError: Error?
         private let access: GroupRosterAccess
         lazy var member = fixture.games { [weak self] in
@@ -872,6 +874,7 @@ struct GroupGameChecks {
 
         func open() throws -> GroupGameJournal.Game {
             let store = try GroupGameJournal(url: directory.appending(path: "journal.store")) { [weak self] context in
+                self?.journalSaves += 1
                 if self?.failNextSave == true {
                     self?.failNextSave = false
                     throw Failure("Injected disk save failure")
@@ -1169,16 +1172,16 @@ struct GroupGameChecks {
         return GroupGameHand(number: number, scores: scores)
     }
 
-    private static func check(_ condition: Bool, _ message: String) throws {
+    static func check(_ condition: Bool, _ message: String) throws {
         guard condition else { throw Failure(message) }
     }
 
-    private static func require<T>(_ value: T?, _ message: String) throws -> T {
+    static func require<T>(_ value: T?, _ message: String) throws -> T {
         guard let value else { throw Failure(message) }
         return value
     }
 
-    private static func expect<Issue: Error & Equatable>(
+    static func expect<Issue: Error & Equatable>(
         _ issue: Issue, _ message: String, operation: () async throws -> Void
     ) async throws {
         do {
@@ -1194,7 +1197,7 @@ struct GroupGameChecks {
         init(_ description: String) { self.description = description }
     }
 
-    private final class Fixture {
+    final class Fixture {
         let id = UUID()
         let playerIDs = [UUID(), UUID()]
         let transport = MemoryStore()
@@ -1253,14 +1256,16 @@ struct GroupGameChecks {
         }
     }
 
-    private final class MemoryStore: GroupGameRecordStore {
+    final class MemoryStore: GroupGameRecordStore {
         var records: [CKRecord.ID: GroupStoredRecord] = [:]
         var beforeSave: (() async throws -> Void)?
         var afterSave: (() async throws -> Void)?
         private(set) var commits = 0
+        private(set) var receiptReads = 0
 
         func record(for id: CKRecord.ID) async throws -> GroupStoredRecord? {
-            try records[id].map { try copy($0, tag: $0.changeTag) }
+            if id.recordName.hasPrefix("game-op-") { receiptReads += 1 }
+            return try records[id].map { try copy($0, tag: $0.changeTag) }
         }
 
         func gameChildren(of game: CKRecord.ID) async throws -> [GroupStoredRecord] {

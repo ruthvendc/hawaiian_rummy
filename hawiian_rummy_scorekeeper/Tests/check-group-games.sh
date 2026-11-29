@@ -15,16 +15,20 @@ xcrun --sdk macosx swiftc -D DEBUG -default-isolation MainActor \
     "$source_dir/Services/GameRules.swift" \
     "$source_dir/Services/GroupCloudStore.swift" \
     "$source_dir/Services/GroupCache.swift" \
+    "$source_dir/Services/GroupMembershipDenialStore.swift" \
     "$source_dir/Services/GroupRepository.swift" \
+    "$source_dir/Services/GroupRefreshDiagnostics.swift" \
     "$source_dir/Services/GroupRoster.swift" \
     "$source_dir/Services/GroupRosterCloudStore.swift" \
     "$source_dir/Services/GroupsModel.swift" \
     "$source_dir/Services/GroupGameJournal.swift" \
+    "$source_dir/Services/GroupGameReviewModel.swift" \
     "$source_dir/Services/GroupGameSyncCoordinator.swift" \
     "$source_dir/Services/GroupGameStore.swift" \
     "$source_dir/Services/GroupGameScoring.swift" \
     "$source_dir/Services/GroupGameVerification.swift" \
     "$project_dir/Tests/GroupGameChecks.swift" \
+    "$project_dir/Tests/GroupGameReviewChecks.swift" \
     -o "$output_dir/GroupGameChecks"
 
 "$output_dir/GroupGameChecks"

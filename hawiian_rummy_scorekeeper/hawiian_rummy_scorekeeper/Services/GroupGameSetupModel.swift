@@ -146,7 +146,7 @@ final class GroupGameSetup {
         guard online, !isCheckingChoices else { return }
         isRefreshingChoices = true
         defer { isRefreshingChoices = false }
-        await groups.refresh()
+        await groups.refresh(trigger: .gamePicker)
         updateChoices(recheck: true)
     }
 

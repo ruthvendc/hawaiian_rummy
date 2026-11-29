@@ -92,13 +92,16 @@ enum GroupRepositoryError: LocalizedError {
 
 struct GroupDiscoveryResult {
     let groups: [GroupSummary]
-    var skippedRoots = 0
+    var unresolvedRootCount = 0
+    var missingPrivateRoots: [GroupSummary.Scope] = []
+
+    var skippedRoots: Int { unresolvedRootCount + missingPrivateRoots.count }
 
     // The list alone cannot prove that a previously cached scope has disappeared.
     func reconcile(
         cached: [GroupSummary], confirmRemoval: (GroupSummary) async throws -> Bool,
         trace: GroupAccountLaunchDiagnostic.RefreshTrace?
-    ) async throws -> (groups: [GroupSummary], incomplete: Bool) {
+    ) async throws -> (groups: [GroupSummary], incomplete: Bool, duplicates: Int, retainedOmissions: Int) {
         let byID = Dictionary(grouping: groups, by: \.id)
         let found = groups.filter { byID[$0.id]?.count == 1 }
         let scopes = Set(found.map(\.scope))
@@ -112,11 +115,28 @@ struct GroupDiscoveryResult {
         }
         let retainedIDs = Set(retained.map(\.id))
         return (found.filter { !retainedIDs.contains($0.id) } + retained,
-                skippedRoots > 0 || found.count != groups.count || !retained.isEmpty)
+                skippedRoots > 0 || found.count != groups.count || !retained.isEmpty,
+                groups.count - found.count, retained.count)
     }
 }
 
 struct GroupRepository {
+    struct DiscoveryDatabase {
+        let listZones: () async throws -> [CKRecordZone]
+        let fetchRoot: (CKRecord.ID) async throws -> CKRecord
+
+        init(listZones: @escaping () async throws -> [CKRecordZone],
+             fetchRoot: @escaping (CKRecord.ID) async throws -> CKRecord) {
+            self.listZones = listZones
+            self.fetchRoot = fetchRoot
+        }
+
+        init(_ database: CKDatabase) {
+            self.init(listZones: { try await database.allRecordZones() },
+                      fetchRoot: { try await database.record(for: $0) })
+        }
+    }
+
     private static let zonePrefix = "RummyGroup-"
     private static let rootName = "group"
     private static let memberNamePrefix = "member-name-"
@@ -156,16 +176,30 @@ struct GroupRepository {
 
     func discover() async throws -> [GroupSummary] { try await discoverGroups().groups }
 
-    func discoverGroups(trace: GroupAccountLaunchDiagnostic.RefreshTrace? = nil) async throws -> GroupDiscoveryResult {
-        async let owned = discover(in: container.privateCloudDatabase, isOwner: true, trace: trace)
-        async let joined = discover(in: container.sharedCloudDatabase, isOwner: false, trace: trace)
+    func discoverGroups(
+        trace: GroupAccountLaunchDiagnostic.RefreshTrace? = nil,
+        scan: GroupRefreshDiagnostics.DiscoveryScan? = nil
+    ) async throws -> GroupDiscoveryResult {
+        try await Self.discoverGroups(privateDatabase: .init(container.privateCloudDatabase),
+                                      sharedDatabase: .init(container.sharedCloudDatabase), trace: trace, scan: scan)
+    }
+
+    static func discoverGroups(
+        privateDatabase: DiscoveryDatabase, sharedDatabase: DiscoveryDatabase,
+        trace: GroupAccountLaunchDiagnostic.RefreshTrace? = nil,
+        scan: GroupRefreshDiagnostics.DiscoveryScan? = nil
+    ) async throws -> GroupDiscoveryResult {
+        async let owned = discover(in: privateDatabase, scope: .privateDatabase, trace: trace, scan: scan)
+        async let joined = discover(in: sharedDatabase, scope: .sharedDatabase, trace: trace, scan: scan)
         let results = try await (owned, joined)
         let (privateResult, sharedResult) = results
         let groups = (privateResult.groups + sharedResult.groups).sorted {
             let order = $0.name.localizedStandardCompare($1.name)
             return order == .orderedSame ? $0.id.uuidString < $1.id.uuidString : order == .orderedAscending
         }
-        return GroupDiscoveryResult(groups: groups, skippedRoots: privateResult.skippedRoots + sharedResult.skippedRoots)
+        return GroupDiscoveryResult(groups: groups,
+                                    unresolvedRootCount: privateResult.unresolvedRootCount + sharedResult.unresolvedRootCount,
+                                    missingPrivateRoots: privateResult.missingPrivateRoots)
     }
 
     func confirmGroupRemoval(_ group: GroupSummary, account: String) async throws -> Bool {
@@ -177,7 +211,10 @@ struct GroupRepository {
         }
     }
 
-    func create(name: String, displayName: String, id: UUID, account: String) async throws -> GroupSummary {
+    func create(
+        name: String, displayName: String, id: UUID, account: String,
+        authorizeMutation: () async throws -> Void
+    ) async throws -> GroupSummary {
         let memberName = try validatedMemberName(displayName)
         let database = container.privateCloudDatabase
         let zone = CKRecordZone(zoneName: Self.zoneName(id))
@@ -185,14 +222,14 @@ struct GroupRepository {
 
         // Keep the same identity when retrying after an ambiguous server response.
         if let existing = try await existingRoot(rootID, in: database) {
-            let group = try summary(for: existing, isOwner: true)
-            let details = try await details(for: group)
+            let group = try Self.summary(for: existing, isOwner: true)
+            let details = try await details(for: group, account: account)
             guard let url = details.share.url else { throw GroupRepositoryError.invalidGroup }
-            try await publishInvitationURL(url, on: existing, account: account)
+            try await publishInvitationURL(url, on: existing, authorizeMutation: authorizeMutation)
             return group
         }
 
-        try await verifyAccount(account)
+        try await authorizeMutation()
         _ = try await database.save(zone)
         let root = CKRecord(recordType: GroupRecordTypes.group, recordID: rootID)
         root["groupID"] = id.uuidString
@@ -205,7 +242,7 @@ struct GroupRepository {
         share.publicPermission = .none
         share.allowsAccessRequests = true
 
-        try await verifyAccount(account)
+        try await authorizeMutation()
         var records: [CKRecord] = [root, share]
         if !memberName.isEmpty { records.append(makeNameRecord(memberName, account: account, root: rootID)) }
         let result = try await database.modifyRecords(
@@ -220,19 +257,12 @@ struct GroupRepository {
               let url = savedShare.url, savedShare.publicPermission == .none else {
             throw GroupRepositoryError.invalidGroup
         }
-        try await publishInvitationURL(url, on: savedRoot, account: account)
-        return try summary(for: savedRoot, isOwner: true)
+        try await publishInvitationURL(url, on: savedRoot, authorizeMutation: authorizeMutation)
+        return try Self.summary(for: savedRoot, isOwner: true)
     }
 
-    func details(for group: GroupSummary) async throws -> GroupDetails {
-        let (root, fetchedShare) = try await groupShare(for: group)
-        guard let share = fetchedShare,
-              share.publicPermission == .none,
-              let participant = share.currentUserParticipant,
-              participant.acceptanceStatus == .accepted || participant.role == .owner,
-              (participant.role == .owner) == group.isOwner else {
-            throw GroupRepositoryError.invalidGroup
-        }
+    func details(for group: GroupSummary, account: String) async throws -> GroupDetails {
+        let (root, share, _) = try await verifiedMembership(for: group, account: account)
         var invitationURL = share.url
         // A member may receive a share with restricted fields. Verify the link from the
         // shared root before surfacing it, since group writers can edit that record.
@@ -244,7 +274,7 @@ struct GroupRepository {
             invitationURL = url
         }
         return try GroupDetails(
-            group: summary(for: root, isOwner: group.isOwner), share: share, invitationURL: invitationURL
+            group: Self.summary(for: root, isOwner: group.isOwner), share: share, invitationURL: invitationURL
         )
     }
 
@@ -288,26 +318,34 @@ struct GroupRepository {
     }
 
     func gameManagementShare(for group: GroupSummary, account: String) async throws -> CKShare {
-        let (share, access) = try await verifiedMembership(for: group, account: account)
+        let (_, share, access) = try await verifiedMembership(for: group, account: account)
         try access.requireOwner()
         return share
     }
 
     private func verifiedMembership(
         for group: GroupSummary, account: String
-    ) async throws -> (share: CKShare, access: GroupRosterAccess) {
-        try await verifyAccount(account)
+    ) async throws -> (root: CKRecord, share: CKShare, access: GroupRosterAccess) {
+        try await Self.verifiedMembership(for: group, account: account, expectedRoot: rootID(for: group),
+                                          verify: verifyAccount, fetch: groupShare)
+    }
+
+    static func verifiedMembership(
+        for group: GroupSummary, account: String, expectedRoot: CKRecord.ID,
+        verify: (String) async throws -> Void, fetch: (GroupSummary) async throws -> (CKRecord, CKShare?)
+    ) async throws -> (root: CKRecord, share: CKShare, access: GroupRosterAccess) {
+        try await verify(account)
         let root: CKRecord
         let fetchedShare: CKShare?
         do {
-            (root, fetchedShare) = try await groupShare(for: group)
+            (root, fetchedShare) = try await fetch(group)
         } catch where Self.isConfirmedGroupAbsence(error) {
-            try await verifyAccount(account)
+            try await verify(account)
             throw GroupRosterError.accessLost
         }
-        try await verifyAccount(account)
-        guard root.recordID == rootID(for: group),
-              try summary(for: root, isOwner: group.isOwner).id == group.id else {
+        try await verify(account)
+        guard root.recordID == expectedRoot,
+              try Self.summary(for: root, isOwner: group.isOwner).id == group.id else {
             throw GroupRepositoryError.invalidGroup
         }
         guard let shareID = root.share?.recordID else { throw GroupRosterError.accessLost }
@@ -321,7 +359,7 @@ struct GroupRepository {
         guard isOwner == group.isOwner else { throw GroupRepositoryError.invalidGroup }
         // These roles govern app actions. A read/write participant has broader CloudKit permissions.
         let role: GroupRosterAccess.Role = isOwner ? .owner : participant.permission == .readWrite ? .editor : .reader
-        return (share, GroupRosterAccess(role: role, groupID: group.id, account: account,
+        return (root, share, GroupRosterAccess(role: role, groupID: group.id, account: account,
                                         participantID: participant.participantID))
     }
 
@@ -363,7 +401,7 @@ struct GroupRepository {
     func saveMyDisplayName(_ input: String, in group: GroupSummary, account: String) async throws {
         let name = try validatedMemberName(input)
         try await verifyAccount(account)
-        let current = try await details(for: group)
+        let current = try await details(for: group, account: account)
         // CloudKit identifies this participant for the current session. Its exposed
         // identity can be an alias and need not match the container account record ID.
         guard current.canEditMyDisplayName, let participant = current.share.currentUserParticipant else {
@@ -459,7 +497,7 @@ struct GroupRepository {
     }
 
     func changeMembership(_ change: GroupMembershipChange, group: GroupSummary, account: String) async throws {
-        let details = try await ownerDetails(for: group)
+        let details = try await ownerDetails(for: group, account: account)
         let share = details.share
         switch change {
         case .approve(let lookup):
@@ -487,13 +525,13 @@ struct GroupRepository {
 
     func leave(_ group: GroupSummary, account: String) async throws {
         guard !group.isOwner else { throw GroupRepositoryError.invalidGroup }
-        let details = try await self.details(for: group)
+        let details = try await self.details(for: group, account: account)
         try await verifyAccount(account)
         _ = try await container.sharedCloudDatabase.deleteRecord(withID: details.share.recordID)
     }
 
     func delete(_ group: GroupSummary, account: String) async throws {
-        _ = try await ownerDetails(for: group)
+        _ = try await ownerDetails(for: group, account: account)
         try await verifyAccount(account)
         _ = try await container.privateCloudDatabase.deleteRecordZone(withID: rootID(for: group).zoneID)
     }
@@ -545,76 +583,110 @@ struct GroupRepository {
         return groupID
     }
 
-    private func discover(
-        in database: CKDatabase, isOwner: Bool, trace: GroupAccountLaunchDiagnostic.RefreshTrace?
+    private static func discover(
+        in database: DiscoveryDatabase, scope: GroupRefreshDiagnostics.DiscoveryScan.Database,
+        trace: GroupAccountLaunchDiagnostic.RefreshTrace?, scan: GroupRefreshDiagnostics.DiscoveryScan?
     ) async throws -> GroupDiscoveryResult {
-        let scope = isOwner ? "Private" : "Shared"
+        let isOwner = scope == .privateDatabase
+        let label = isOwner ? "Private" : "Shared"
         let zones: [CKRecordZone]
         do {
-            trace?.record("\(scope) zone list started")
-            zones = try await database.allRecordZones()
+            trace?.record("\(label) zone list started")
+            zones = try await database.listZones()
         } catch {
-            trace?.record("\(scope) zone list failed · \(GroupAccountLaunchDiagnostic.errorCode(error))")
+            scan?.record(failureReason(error), in: scope, error: error)
+            trace?.record("\(label) zone list failed · \(GroupAccountLaunchDiagnostic.errorCode(error))")
             throw error
         }
+        let groupZones = zones.compactMap { zone in
+            groupID(in: zone.zoneID).map { (zone: zone.zoneID, groupID: $0) }
+        }
+        scan?.listed(groupZones.count, in: scope)
         if let trace {
-            let groupIDs = zones.compactMap { Self.groupID(in: $0.zoneID) }
-            let listed = trace.knowsTarget ? (groupIDs.contains(where: trace.isTarget) ? "yes" : "no") : "test group not identified yet"
-            trace.record("\(scope) zone list returned \(groupIDs.count) group zone(s) · test zone listed \(listed)")
+            let listed = trace.knowsTarget
+                ? (groupZones.contains { trace.isTarget($0.groupID) } ? "yes" : "no")
+                : "test group not identified yet"
+            trace.record("\(label) zone list returned \(groupZones.count) group zone(s) · test zone listed \(listed)")
         }
         var groups: [GroupSummary] = []
-        var skippedRoots = 0
-        for zone in zones {
-            guard let groupID = Self.groupID(in: zone.zoneID) else { continue }
-            let id = CKRecord.ID(recordName: Self.rootName, zoneID: zone.zoneID)
-            var stage = "group root fetch"
+        var unresolvedRootCount = 0
+        var missingPrivateRoots: [GroupSummary.Scope] = []
+        for (zone, groupID) in groupZones {
+            try Task.checkCancellation()
+            let id = CKRecord.ID(recordName: rootName, zoneID: zone)
             do {
-                let root = try await existingRoot(id, in: database) { error in
-                    trace?.skipped("\(scope) group root fetch", groupID: groupID, reason: GroupAccountLaunchDiagnostic.errorCode(error))
-                }
-                if let root {
-                    if root.share != nil {
-                        stage = "group root validation"
-                        groups.append(try summary(for: root, isOwner: isOwner))
-                    } else {
-                        trace?.skipped("\(scope) group root", groupID: groupID, reason: "share reference absent")
-                    }
-                }
-                if root?.share == nil { skippedRoots += 1 }
-            } catch {
-                let reason = GroupAccountLaunchDiagnostic.errorCode(error)
-                if !isOwner && GroupsModel.isAccessLoss(error) {
-                    skippedRoots += 1
-                    trace?.skipped("\(scope) \(stage)", groupID: groupID, reason: reason)
+                let root = try await database.fetchRoot(id)
+                guard root.recordID == id else { throw GroupRepositoryError.invalidGroup }
+                let group = try summary(for: root, isOwner: isOwner)
+                guard root.share != nil else {
+                    unresolvedRootCount += 1
+                    scan?.record(.missingShareReferences, in: scope, skipped: true)
+                    trace?.skipped("\(label) group root", groupID: groupID, reason: "share reference absent")
                     continue
                 }
-                trace?.record("\(scope) \(stage) failed · \(reason) · test group \(trace?.isTarget(groupID) == true ? "yes" : "unknown or other")")
+                groups.append(group)
+                scan?.record(.validGroups, in: scope)
+            } catch let error as CKError where error.code == .unknownItem && isOwner {
+                if zone.zoneName == zoneName(groupID) {
+                    missingPrivateRoots.append(.init(id: groupID, zoneOwner: zone.ownerName, isOwner: true))
+                } else {
+                    unresolvedRootCount += 1
+                }
+                scan?.record(.missingRoots, in: scope, error: error, skipped: true)
+                trace?.skipped("\(label) group root fetch", groupID: groupID, reason: GroupAccountLaunchDiagnostic.errorCode(error))
+            } catch {
+                let outcome = failureReason(error)
+                let reason = GroupAccountLaunchDiagnostic.errorCode(error)
+                if outcome == .missingZones || (!isOwner && GroupsModel.isAccessLoss(error)) {
+                    unresolvedRootCount += 1
+                    scan?.record(outcome, in: scope, error: error, skipped: true)
+                    trace?.skipped("\(label) group root fetch", groupID: groupID, reason: reason)
+                    continue
+                }
+                scan?.record(outcome, in: scope, error: error)
+                let stage = outcome == .invalidRoots ? "group root validation" : "group root fetch"
+                trace?.record("\(label) \(stage) failed · \(reason) · test group \(trace?.isTarget(groupID) == true ? "yes" : "unknown or other")")
                 throw error
             }
         }
-        trace?.record("\(scope) discovery returned · \(GroupAccountLaunchDiagnostic.groupSummary(groups))")
-        return GroupDiscoveryResult(groups: groups, skippedRoots: skippedRoots)
+        trace?.record("\(label) discovery returned · \(GroupAccountLaunchDiagnostic.groupSummary(groups))")
+        return GroupDiscoveryResult(groups: groups, unresolvedRootCount: unresolvedRootCount,
+                                    missingPrivateRoots: missingPrivateRoots)
     }
 
-    private func existingRoot(
-        _ id: CKRecord.ID, in database: CKDatabase, onMissing: ((CKError) -> Void)? = nil
-    ) async throws -> CKRecord? {
+    private static func failureReason(_ error: Error) -> GroupRefreshDiagnostics.DiscoveryScan.Reason {
+        if case GroupRepositoryError.invalidGroup = error { return .invalidRoots }
+        if error is CancellationError { return .cancelled }
+        return switch (error as? CKError)?.code {
+        case .unknownItem: .missingRoots
+        case .zoneNotFound: .missingZones
+        case .permissionFailure: .permissionFailures
+        case .participantMayNeedVerification: .participantVerificationRequired
+        case .networkUnavailable, .networkFailure, .serviceUnavailable, .requestRateLimited, .zoneBusy, .serverResponseLost:
+            .transientFailures
+        case .operationCancelled: .cancelled
+        default: .otherFailures
+        }
+    }
+
+    private func existingRoot(_ id: CKRecord.ID, in database: CKDatabase) async throws -> CKRecord? {
         do {
             return try await database.record(for: id)
         } catch let error as CKError where error.code == .unknownItem || error.code == .zoneNotFound {
-            onMissing?(error)
             return nil
         }
     }
 
-    private func publishInvitationURL(_ url: URL, on root: CKRecord, account: String) async throws {
+    private func publishInvitationURL(
+        _ url: URL, on root: CKRecord, authorizeMutation: () async throws -> Void
+    ) async throws {
         guard root["invitationURL"] as? String != url.absoluteString else { return }
         root["invitationURL"] = url.absoluteString
-        try await verifyAccount(account)
+        try await authorizeMutation()
         _ = try await container.privateCloudDatabase.save(root)
     }
 
-    private func summary(for root: CKRecord, isOwner: Bool) throws -> GroupSummary {
+    private static func summary(for root: CKRecord, isOwner: Bool) throws -> GroupSummary {
         let zone = root.recordID.zoneID
         guard root.recordType == GroupRecordTypes.group,
               root.recordID.recordName == Self.rootName,
@@ -627,9 +699,9 @@ struct GroupRepository {
         return GroupSummary(id: id, zoneOwner: zone.ownerName, name: name, isOwner: isOwner)
     }
 
-    private func ownerDetails(for group: GroupSummary) async throws -> GroupDetails {
+    private func ownerDetails(for group: GroupSummary, account: String) async throws -> GroupDetails {
         guard group.isOwner else { throw GroupRepositoryError.ownerRequired }
-        return try await details(for: group)
+        return try await details(for: group, account: account)
     }
 
     private func requester(_ lookup: CKUserIdentity.LookupInfo, in share: CKShare) throws -> CKShare.AccessRequester {
@@ -662,6 +734,8 @@ final class GroupAccountLaunchDiagnostic {
     struct TraceEvent: Identifiable {
         let id: Int
         let text: String
+        let scoringAccount: String?
+        let journalScope: GroupGameJournal.Scope?
     }
 
     final class RefreshTrace {
@@ -742,6 +816,7 @@ final class GroupAccountLaunchDiagnostic {
     private static let baselineKey = "debug.groupAccountDiagnostic.baselineDigest"
     let mode: Mode
     let usesLaunchEnvironment: Bool
+    let refreshTimeline = GroupRefreshDiagnostics()
     private(set) var lookups: [Lookup: LookupResult] = [:]
     private(set) var comparison = "unknown"
     private(set) var cacheResult: CacheResult?
@@ -750,18 +825,25 @@ final class GroupAccountLaunchDiagnostic {
     private var refreshNumber = 0
     private var targetGroupIDs: Set<UUID> = []
     @ObservationIgnored private var journalNumbers: [UUID: Int] = [:]
+    private let preferences: UserDefaults
     private let baseline: String?
     private var started = false
     private var lookupStarted = false
     private var baselineRecorded = false
     private var finished = false
 
-    private init() {
+    private convenience init() {
+        let preferences = UserDefaults.standard
         let launchMode = ProcessInfo.processInfo.environment["RUMMY_GROUP_ACCOUNT_DIAGNOSTIC"].flatMap(Mode.init(rawValue:))
-        let savedMode = UserDefaults.standard.string(forKey: Self.nextLaunchModeKey).flatMap(Mode.init(rawValue:))
-        mode = launchMode ?? savedMode ?? .off
-        usesLaunchEnvironment = launchMode != nil
-        baseline = mode == .baseline ? nil : UserDefaults.standard.string(forKey: Self.baselineKey)
+        let savedMode = preferences.string(forKey: Self.nextLaunchModeKey).flatMap(Mode.init(rawValue:))
+        self.init(mode: launchMode ?? savedMode ?? .off, preferences: preferences, usesLaunchEnvironment: launchMode != nil)
+    }
+
+    init(mode: Mode, preferences: UserDefaults, usesLaunchEnvironment: Bool = false) {
+        self.mode = mode
+        self.preferences = preferences
+        self.usesLaunchEnvironment = usesLaunchEnvironment
+        baseline = mode == .baseline ? nil : preferences.string(forKey: Self.baselineKey)
     }
 
     var baselineStatus: String {
@@ -796,10 +878,15 @@ final class GroupAccountLaunchDiagnostic {
     func isTarget(_ id: UUID) -> Bool { targetGroupIDs.contains(id) }
 
     func recordJournal(_ entry: GroupGameJournal.Entry, outcome: String) {
+        if entry.needsReview {
+            record("A local scoring journal needs review.", journalScope: entry.scope)
+            return
+        }
         let game = entry.scope.gameID
         let number = journalNumbers[game] ?? journalNumbers.count + 1
         journalNumbers[game] = number
-        record("Journal \(number) · \(isTarget(entry.scope.groupID) ? "test group" : "other or unidentified group") · eligible \(entry.isEligible ? "yes" : "no") · \(entry.operations.count) queued operation(s) · \(outcome)")
+        record("Journal \(number) · \(isTarget(entry.scope.groupID) ? "test group" : "other or unidentified group") · eligible \(entry.isEligible ? "yes" : "no") · \(entry.operations.count) queued operation(s) · \(outcome)",
+               journalScope: entry.scope)
     }
 
     static let targetName = "Game-Verification-3B1"
@@ -821,9 +908,9 @@ final class GroupAccountLaunchDiagnostic {
         return "Non-CloudKit error"
     }
 
-    func record(_ message: String) {
+    func record(_ message: String, scoringAccount: String? = nil, journalScope: GroupGameJournal.Scope? = nil) {
         eventNumber += 1
-        traceEvents.append(TraceEvent(id: eventNumber, text: message))
+        traceEvents.append(TraceEvent(id: eventNumber, text: message, scoringAccount: scoringAccount, journalScope: journalScope))
         if traceEvents.count > 160 { traceEvents.removeFirst(traceEvents.count - 160) }
     }
 
@@ -831,7 +918,7 @@ final class GroupAccountLaunchDiagnostic {
         guard !started else { return nil }
         started = true
         guard mode != .off else { return nil }
-        if mode == .baseline { UserDefaults.standard.removeObject(forKey: Self.baselineKey) }
+        if mode == .baseline { preferences.removeObject(forKey: Self.baselineKey) }
         log("first Groups refresh mode=\(mode.rawValue) baseline=\(baseline == nil ? "missing" : "present")")
         return self
     }
@@ -896,7 +983,7 @@ final class GroupAccountLaunchDiagnostic {
 
     func recordOnlineBaseline(account: String) {
         guard mode == .baseline else { return }
-        UserDefaults.standard.set(Self.digest(account), forKey: Self.baselineKey)
+        preferences.set(Self.digest(account), forKey: Self.baselineKey)
         baselineRecorded = true
         log("baseline=recorded after CloudKit group discovery and account recheck")
     }

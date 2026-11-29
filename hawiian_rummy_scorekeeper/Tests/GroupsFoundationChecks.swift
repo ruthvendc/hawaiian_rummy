@@ -216,11 +216,19 @@ struct GroupsFoundationChecks {
         do {
             _ = try await detailsRelaunched.details(for: owned, verifyAccount: { _ in },
                                                    fetch: { _ in throw CKError(.permissionFailure) })
-            throw Failure(message: "Expected confirmed access loss")
+            throw Failure(message: "Expected the unclassified details failure")
         } catch let error as CKError {
-            try check(error.code == .permissionFailure && !detailsRelaunched.groups.contains(owned) &&
+            try check(error.code == .permissionFailure && detailsRelaunched.containsGroup(owned),
+                      "An unclassified permission error does not establish membership loss")
+        }
+        do {
+            _ = try await detailsRelaunched.details(for: owned, verifyAccount: { _ in },
+                                                   fetch: { _ in throw GroupRosterError.accessLost })
+            throw Failure(message: "Expected confirmed access loss")
+        } catch GroupRosterError.accessLost {
+            try check(!detailsRelaunched.groups.contains(owned) &&
                       detailsRelaunched.cachedDetails(for: owned) == nil,
-                      "A server permission denial removes cached details instead of showing stale access")
+                      "Confirmed membership loss removes cached details instead of showing stale access")
         }
         await detailsRelaunched.refresh(accountID: { "another-account" }, discover: { GroupDiscoveryResult(groups: [other]) })
         try check(detailsRelaunched.cachedDetails(for: owned) == nil && detailsRelaunched.snapshot.groupDetails == nil,
@@ -230,6 +238,8 @@ struct GroupsFoundationChecks {
         try await rosterCacheChecks(directory: directory, group: owned, otherGroup: joined)
         try await offlineDiscoveryChecks(directory: directory)
         try await gameCreationChoicesChecks(directory: directory, owned: owned, joined: joined)
+        try await groupManagementChecks(directory: directory)
+        try await membershipDenialChecks(directory: directory)
         print("Groups Foundation checks passed.")
     }
 
@@ -277,7 +287,7 @@ struct GroupsFoundationChecks {
             return GroupDiscoveryResult(groups: [])
         }
         await model.refresh(accountID: { account }, discover: emptyDiscovery)
-        let resumed = try model.resumableGames()
+        let resumed = try model.savedGames().resumable
         let game = try model.gameJournal(for: route, account: account)
         let reopened = try require(game.load(), "Reopen the journal on cold launch")
         try check(discoveries == 0 && model.scoringAccount == account && model.groups == groups && model.isStale &&
@@ -302,7 +312,7 @@ struct GroupsFoundationChecks {
             throw Failure(message: "Expected the interrupted membership lookup to stop")
         } catch GroupRepositoryError.groupScopeUnavailable {}
         try check(model.groups == groups && (try cache.load(account: account)) == original &&
-                  (try model.resumableGames()).map(\.route) == [route],
+                  (try model.savedGames().resumable).map(\.route) == [route],
                   "An interrupted membership read cannot revoke offline access to the saved scorecard")
 
         model.updateDiscoveryPath(available: true)
@@ -335,14 +345,14 @@ struct GroupsFoundationChecks {
         let owned = GroupSummary(id: UUID(), zoneOwner: "local-owner", name: "Owned", isOwner: true)
         let wrongZone = GroupSummary(id: target.id, zoneOwner: "wrong-owner", name: target.name, isOwner: false)
         await model.refresh(accountID: { account }, discover: {
-            GroupDiscoveryResult(groups: [wrongZone, groups[1], owned], skippedRoots: 1)
+            GroupDiscoveryResult(groups: [wrongZone, groups[1], owned], unresolvedRootCount: 1)
         }, confirmRemoval: { group, verified in
             try check(verified == account, "Omitted scope checks use the resolved account")
             if group.scope == target.scope { throw CKError(.participantMayNeedVerification) }
             return group.scope == groups[2].scope
         })
         let partial = try cache.load(account: account)
-        let partialResume = try model.resumableGames()
+        let partialResume = try model.savedGames().resumable
         try check(model.isStale && Set(model.groups) == Set([target, groups[1], groups[3], owned]) &&
                   partial.groups == model.groups && partialResume.map(\.route) == [route],
                   "A partial scan admits positive scopes, confirms removal individually, and retains an inconclusive shared scope")
@@ -353,7 +363,7 @@ struct GroupsFoundationChecks {
                   "Direct zone absence and permission denial differ from inconclusive participant verification")
         await model.refresh(accountID: { account }, discover: emptyDiscovery, confirmRemoval: { _, _ in true })
         try check(model.groups.isEmpty && !model.isStale && (try cache.load(account: account)).groups.isEmpty &&
-                  (try model.resumableGames()).isEmpty,
+                  (try model.savedGames().resumable).isEmpty,
                   "Confirmed shared revocation and owned-group deletion can produce an authoritative empty cache")
         do {
             _ = try await model.withSharedGroup(target) { _, _ in true }
@@ -363,7 +373,7 @@ struct GroupsFoundationChecks {
                   "Removing visibility or encountering a local miss preserves the stored journal and pending operation")
 
         await model.refresh(accountID: { account }, discover: { GroupDiscoveryResult(groups: [target]) })
-        try check(model.scoringAccount == account && (try model.resumableGames()).map(\.route) == [route],
+        try check(model.scoringAccount == account && (try model.savedGames().resumable).map(\.route) == [route],
                   "Restoring the matching scope under the same account makes the saved game resumable again")
         var identityChecks = 0
         await model.refresh(accountID: {
@@ -374,7 +384,7 @@ struct GroupsFoundationChecks {
                   "A changed account during discovery hides the old session without replacing its disk cache")
         model.updateDiscoveryPath(available: false)
         await model.refresh(accountID: { "different-account" }, discover: emptyDiscovery)
-        try check(model.scoringAccount == "different-account" && (try model.resumableGames()).isEmpty &&
+        try check(model.scoringAccount == "different-account" && (try model.savedGames().resumable).isEmpty &&
                   (try game.load())?.operations.first?.request.id == operationID,
                   "A different account cannot read the old journal and its pending scores survive the switch")
     }
@@ -411,7 +421,7 @@ struct GroupsFoundationChecks {
 
         let renamed = GroupSummary(id: owned.id, zoneOwner: owned.zoneOwner, name: "Renamed", isOwner: owned.isOwner)
         await model.refresh(accountID: { account }, discover: {
-            GroupDiscoveryResult(groups: [joined, renamed], skippedRoots: 1)
+            GroupDiscoveryResult(groups: [joined, renamed], unresolvedRootCount: 1)
         })
         model.updateDiscoveryPath(available: true)
         setup.updateChoices()
@@ -598,12 +608,12 @@ struct GroupsFoundationChecks {
         }
     }
 
-    private static func check(_ condition: Bool, _ message: String) throws {
+    static func check(_ condition: Bool, _ message: String) throws {
         guard condition else { throw Failure(message: message) }
         print("PASS: \(message)")
     }
 
-    private static func require<T>(_ value: T?, _ message: String) throws -> T {
+    static func require<T>(_ value: T?, _ message: String) throws -> T {
         guard let value else { throw Failure(message: message) }
         return value
     }

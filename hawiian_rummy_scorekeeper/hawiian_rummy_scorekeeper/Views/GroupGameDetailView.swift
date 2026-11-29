@@ -8,6 +8,7 @@ struct GroupGameDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var hasPath: Bool?
     @State private var scoring: GroupGameScoring
+    @State private var reviewing: GroupGameJournal.Scope?
     @State private var showingScoreEntry = false
     @State private var reassigning: GroupGameHeader?
     @State private var confirmation: Confirmation?
@@ -21,20 +22,26 @@ struct GroupGameDetailView: View {
 
     var body: some View {
         List {
-            if scoring.canView {
+            if scoring.canView && scoring.hasWorkToReview {
+                conflictContent
+            } else if scoring.canPresentOrdinaryGame {
                 Section {
                     SectionIntroCard(title: route.group.name, subtitle: "Shared scores", icon: "rectangle.stack")
                         .listRowBackground(Color.clear)
                 }
                 GroupGameConnectionStatus(scoring: scoring, checkingConnection: hasPath == nil)
-                if scoring.draft != nil {
+                if scoring.canShowGame && scoring.draft != nil {
                     Button("Resume Score Entry") { showingScoreEntry = true }
                 }
                 if scoring.isDeleted {
                     ContentUnavailableView("Game Permanently Deleted", systemImage: "trash")
+                } else if !scoring.canShowGame {
+                    ContentUnavailableView("Game Unavailable", systemImage: "rectangle.stack")
                 } else if let detail = scoring.detail {
-                    gameContent(detail)
+                    gameContent(detail.game, scorekeeper: detail.scorekeeperName, readOnly: !detail.canScore)
                 }
+            } else if scoring.canView {
+                if let issue = scoring.loadIssue { Text(issue) } else { ProgressView("Loading scores…") }
             } else {
                 ContentUnavailableView("Group Unavailable", systemImage: "person.3",
                                        description: Text("Verify your iCloud account and group access to see saved scores."))
@@ -44,11 +51,11 @@ struct GroupGameDetailView: View {
         .scrollContentBackground(.hidden)
         .navigationTitle("Group Game")
         .navigationBarTitleDisplayMode(.inline)
-        .refreshable { await scoring.refresh() }
+        .refreshable { await scoring.refresh(forceConflictRead: true) }
         .toolbar {
             if scoring.canView {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await scoring.refresh() } }
+                    Button("Refresh", systemImage: "arrow.clockwise") { Task { await scoring.refresh(forceConflictRead: true) } }
                         .disabled(!scoring.online || scoring.isBusy)
                 }
             }
@@ -64,15 +71,36 @@ struct GroupGameDetailView: View {
         .task(id: scoring.canView) {
             if scoring.canView { await scoring.refresh() } else { scoring.discardInaccessibleGame() }
         }
+        .task(id: scoring.conflictReview?.context) {
+            await scoring.conflictReview?.refreshIfNeeded()
+        }
         .onChange(of: model.gameSync.changeID) { _, _ in scoring.journalDidChange() }
-        .onChange(of: scoring.draft != nil) { _, hasDraft in showingScoreEntry = hasDraft }
+        .onChange(of: scoring.canView && !scoring.hasWorkToReview && scoring.canShowGame && scoring.draft != nil) { _, canShowDraft in
+            showingScoreEntry = canShowDraft
+        }
         .sheet(isPresented: $showingScoreEntry, onDismiss: {
             if let draft = scoring.draft, draft.values == draft.originalValues { scoring.closeDraft() }
         }) {
             GroupGameScoreEntryView(scoring: scoring)
         }
+        .sheet(item: $reviewing) { scope in
+            NavigationStack {
+                Group {
+                    if let review = scoring.conflictReview, review.scope == scope {
+                        GroupGameReviewView(review: review)
+                    } else {
+                        GroupGameReviewView(scope: scope, groups: model)
+                    }
+                }
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { reviewing = nil } }
+                }
+            }
+        }
         .sheet(item: $reassigning) { header in
-            GroupGameScorekeeperPicker(scoring: scoring, header: header)
+            if scoring.canPresentOrdinaryGame && scoring.canShowGame {
+                GroupGameScorekeeperPicker(scoring: scoring, header: header)
+            }
         }
         .confirmationDialog(confirmation?.title ?? "", isPresented: $confirming,
                             titleVisibility: .visible, presenting: confirmation) { confirmation in
@@ -140,12 +168,43 @@ struct GroupGameDetailView: View {
         }
     }
 
-    @ViewBuilder private func gameContent(_ detail: GroupGameScoring.Detail) -> some View {
-        let game = detail.game
+    @ViewBuilder private var conflictContent: some View {
+        Section("Needs review") {
+            if let scope = scoring.conflictReview?.scope, model.gameReviewContext(for: scope) != nil {
+                Button("Review Local Scores", systemImage: "list.bullet.clipboard") { reviewing = scope }
+            }
+        }
+        switch scoring.conflictReview?.state {
+        case .ready(_, .current(let game, _), _):
+            gameContent(game, readOnly: true)
+        case .ready(_, .previouslyConfirmed(let game), _):
+            gameContent(game, readOnly: true, previouslyConfirmed: true)
+        case .connectionRequired:
+            GroupGameReviewConnectionRequired()
+        case .gameUnavailable:
+            Text("The shared game is unavailable. Your local scoring changes are still on this device.")
+        case .accessLost, .accessUnverified:
+            Text("Group access is required to view these scores. Your local scoring changes are still on this device.")
+        case .identityUnavailable:
+            Text("Verify your iCloud account to view local scores.")
+        case .journalUnavailable:
+            Text("Local score details couldn’t be opened.")
+        case .checking, nil:
+            ProgressView("Checking access…")
+        }
+    }
+
+    @ViewBuilder private func gameContent(
+        _ game: GroupGameSnapshot, scorekeeper: String? = nil, readOnly: Bool, previouslyConfirmed: Bool = false
+    ) -> some View {
         Section {
-            GroupGameSummary(header: game.header, scorekeeper: detail.scorekeeperName)
-            if game.header.status == .inProgress && !detail.canScore {
-                Label("Read only · Assigned scorekeeper can edit", systemImage: "lock")
+            if previouslyConfirmed {
+                Label("Last confirmed shared scores", systemImage: "clock")
+            }
+            GroupGameSummary(header: game.header, scorekeeper: scorekeeper,
+                             showsScorekeeper: !previouslyConfirmed && !scoring.hasWorkToReview)
+            if game.header.status == .inProgress && readOnly {
+                Label(scoring.hasWorkToReview ? "Read only" : "Read only · Assigned scorekeeper can edit", systemImage: "lock")
                     .foregroundStyle(.secondary)
             }
             if let header = scoring.managementHeader {
@@ -341,7 +400,7 @@ private struct GroupGameScoreEntryView: View {
 
     var body: some View {
         NavigationStack {
-            if let draft = scoring.draft {
+            if scoring.canPresentOrdinaryGame, scoring.canShowGame, let draft = scoring.draft {
                 Form {
                     Section {
                         Text("Round \(draft.round) · Hand \(draft.hand)").font(.headline)

@@ -436,10 +436,17 @@ extension GroupRepository {
         }
     }
 
-    func gameScorekeeperNames(for group: GroupSummary, account: String) async -> [String: String] {
+    func gameScorekeeperNames(for group: GroupSummary, account: String) async throws -> [String: String] {
         let viewerKey = GroupRosterAccess(role: .reader, groupID: group.id, account: account).creatorKey
         var names = [viewerKey: "You"]
-        guard let liveDetails = try? await details(for: group) else { return names }
+        let liveDetails: GroupDetails
+        do {
+            liveDetails = try await details(for: group, account: account)
+        } catch GroupRosterError.accessLost {
+            throw GroupRosterError.accessLost
+        } catch {
+            return names
+        }
         let details = await loadMemberDisplayNames(in: liveDetails, account: account)
         for participant in [details.share.owner] + details.members {
             let isOwner = participant.role == .owner

@@ -36,7 +36,7 @@ final class GroupGameJournal {
         let environment: String
     }
 
-    struct Scope: Codable, Hashable {
+    struct Scope: Codable, Hashable, Identifiable {
         let namespace: Namespace
         let groupID: UUID
         let zoneOwner: String
@@ -52,8 +52,11 @@ final class GroupGameJournal {
         }
 
         func matches(_ group: GroupSummary) -> Bool {
-            groupID == group.id && zoneOwner == group.zoneOwner && isOwner == group.isOwner
+            groupScope == group.scope
         }
+
+        var groupScope: GroupSummary.Scope { .init(id: groupID, zoneOwner: zoneOwner, isOwner: isOwner) }
+        var id: Self { self }
     }
 
     struct Operation: Codable {
@@ -83,6 +86,7 @@ final class GroupGameJournal {
 
         var canResume: Bool { isEligible && (confirmed.header.status == .inProgress || !operations.isEmpty) }
         var needsReview: Bool { replayBlocked == true || operations.contains { $0.state == .needsReview } }
+        var hasWorkToReview: Bool { needsReview && !operations.isEmpty }
         var syncStatus: String {
             if needsReview { return "Needs review · Local scores kept on this device" }
             return switch operations.first?.state {
@@ -322,7 +326,9 @@ final class GroupGameJournal {
     private func decode(_ record: GroupGameJournalRecord?, scope: Scope) throws -> Entry? {
         guard let record else { return nil }
         let entry = try decode(record)
-        guard entry.scope == scope else { throw GroupGameJournalError.invalidEntry }
+        guard entry.scope == scope, record.namespace == (try Self.key(for: scope.namespace)) else {
+            throw GroupGameJournalError.invalidEntry
+        }
         return entry
     }
 

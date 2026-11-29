@@ -1,11 +1,14 @@
 #if DEBUG
 import CloudKit
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 struct GroupsView: View {
     let model: GroupsModel
     @State private var path: [UUID] = []
     @State private var sheet: GroupSheet?
+    @State private var createDismissalIssue: String?
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -13,8 +16,13 @@ struct GroupsView: View {
                 Section {
                     SectionIntroCard(title: "Your Groups", subtitle: "Play with family and friends", icon: "person.3.fill")
                         .listRowBackground(Color.clear)
-                    Button("Create Group", systemImage: "plus.circle") { sheet = .create }
-                        .disabled(model.account == nil || model.isStale)
+                    Button("Create Group", systemImage: "plus.circle") {
+                        createDismissalIssue = nil
+                        sheet = .create(model.groupCreationContext)
+                    }
+                    if let createDismissalIssue {
+                        Text(createDismissalIssue).font(.footnote).foregroundStyle(.secondary)
+                    }
                     Button("Join Group", systemImage: "link") { sheet = .join }
                         .disabled(model.account == nil || model.isStale)
                 }
@@ -26,13 +34,14 @@ struct GroupsView: View {
                     Section {
                         Text(model.isStale ? "Couldn’t refresh iCloud. Showing saved groups." : issue)
                             .font(.footnote).foregroundStyle(.secondary)
-                        Button("Refresh Groups") { Task { await model.refresh() } }
+                        Button("Refresh Groups") { Task { await model.refresh(trigger: .refreshButton) } }
                     }
                 }
                 if model.isStale && model.refreshIssue == nil {
                     Text("Showing saved groups. Pull down to refresh.").foregroundStyle(.secondary)
                 }
                 if let issue = model.cacheIssue { Text(issue).foregroundStyle(.secondary) }
+                if let issue = model.authorizationIssue { Text(issue).foregroundStyle(.secondary) }
                 if let issue = model.invitationIssue {
                     Text(issue).foregroundStyle(.secondary)
                 } else if model.nativeInvitation != nil {
@@ -60,7 +69,7 @@ struct GroupsView: View {
             .background(Color.softPurpleBackground)
             .navigationTitle("Groups")
             .navigationBarTitleDisplayMode(.inline)
-            .refreshable { await model.refresh() }
+            .refreshable { await model.refresh(trigger: .pullToRefresh) }
             .navigationDestination(for: UUID.self) { id in
                 if let group = model.groups.first(where: { $0.id == id }) {
                     GroupDetailView(group: group, model: model)
@@ -69,16 +78,19 @@ struct GroupsView: View {
                 }
             }
         }
-        .task { await model.refresh() }
+        .task { await model.refresh(trigger: .groupsScreen) }
         .onChange(of: model.account) { oldAccount, _ in
             if oldAccount != nil {
+                if case .create = sheet {
+                    createDismissalIssue = GroupsModel.GroupCreationIssue.contextChanged.errorDescription
+                }
                 path = []
                 sheet = nil
             }
         }
         .sheet(item: $sheet, onDismiss: { model.actionIssue = nil }) { route in
             switch route {
-            case .create: CreateGroupView(model: model)
+            case .create(let context): CreateGroupView(model: model, context: context)
             case .join: JoinGroupView(model: model)
             }
         }
@@ -88,69 +100,108 @@ struct GroupsView: View {
 private struct ResumableGroupGamesView: View {
     private struct LoadKey: Equatable {
         let account: String?
+        let session: UUID
         let scopes: Set<GroupSummary.Scope>
         let journal: UUID
     }
 
     let model: GroupsModel
-    @State private var items: [GroupGameJournal.ResumeItem] = []
+    @State private var games = GroupsModel.SavedGames()
     @State private var loadedAccount: String?
+    @State private var loadedSession: UUID?
+    @State private var loadedJournal: UUID?
     @State private var loadFailed = false
 
     var body: some View {
-        let visible = items.filter { model.containsGroup($0.route.group) }
+        let visible = games.resumable.filter { model.containsGroup($0.route.group) }
         List {
             if model.scoringAccount == nil {
                 Text("Verify your iCloud account to resume saved group scoring.")
-            } else if loadedAccount != model.scoringAccount {
+            } else if loadedAccount != model.scoringAccount || loadedSession != model.accountGeneration ||
+                        loadedJournal != model.gameSync.changeID {
                 ProgressView("Loading saved games…")
             } else if loadFailed {
                 Text("Couldn’t open saved scoring on this device.")
-            } else if visible.isEmpty {
-                Text("No group games saved for offline scoring.")
             } else {
-                ForEach(visible) { item in
-                    NavigationLink {
-                        GroupGameDetailView(route: item.route, model: model)
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text(item.route.group.name).font(.headline)
-                            GroupGameSummary(header: item.header, scorekeeper: "You")
-                            Text(item.syncStatus).foregroundStyle(.secondary)
+                if visible.isEmpty && games.review.isEmpty && !games.hasUnreadableData {
+                    Text("No group games saved for offline scoring.")
+                }
+                if !visible.isEmpty {
+                    Section("Resume scoring") {
+                        ForEach(visible) { item in
+                            NavigationLink {
+                                GroupGameDetailView(route: item.route, model: model)
+                            } label: {
+                                VStack(alignment: .leading) {
+                                    Text(item.route.group.name).font(.headline)
+                                    GroupGameSummary(header: item.header, scorekeeper: nil, showsScorekeeper: false)
+                                    Text(item.syncStatus).foregroundStyle(.secondary)
+                                }
+                            }
                         }
                     }
+                }
+                if !games.review.isEmpty {
+                    Section("Needs review") {
+                        ForEach(games.review) { item in
+                            NavigationLink {
+                                GroupGameReviewView(scope: item.scope, groups: model)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("Review Local Scores")
+                                    if let group = model.cachedGroupForGameReview(item) {
+                                        Text(group.name).font(.subheadline).foregroundStyle(.secondary)
+                                        if let date = item.gameDate {
+                                            Text(date.formatted(date: .abbreviated, time: .shortened))
+                                                .font(.subheadline).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+                                .accessibilityElement(children: .combine)
+                            }
+                        }
+                    }
+                }
+                if games.hasUnreadableData {
+                    Label("Some saved game data couldn’t be opened.", systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.secondary)
                 }
             }
         }
         .navigationTitle("Resume Group Game")
-        .task(id: LoadKey(account: model.scoringAccount, scopes: Set(model.groups.map(\.scope)),
+        .task(id: LoadKey(account: model.scoringAccount, session: model.accountGeneration, scopes: Set(model.groups.map(\.scope)),
                           journal: model.gameSync.changeID)) { load() }
         .refreshable { load() }
         .onChange(of: visibilityTrace(visible), initial: true) { _, message in
-            if let message { GroupAccountLaunchDiagnostic.activeTrace?.record(message) }
+            if let message { GroupAccountLaunchDiagnostic.activeTrace?.record(message, scoringAccount: model.scoringAccount) }
         }
     }
 
     private func visibilityTrace(_ visible: [GroupGameJournal.ResumeItem]) -> String? {
         guard let trace = GroupAccountLaunchDiagnostic.activeTrace else { return nil }
         guard model.scoringAccount != nil else { return "Resume screen · scoring identity unresolved" }
-        guard loadedAccount == model.scoringAccount else { return "Resume screen · waiting for the current account’s journals" }
+        guard loadedAccount == model.scoringAccount, loadedSession == model.accountGeneration else {
+            return "Resume screen · waiting for the current account’s journals"
+        }
         guard !loadFailed else { return "Resume screen · local store read failed" }
-        let testInResults = items.contains { trace.isTarget($0.route.group.id) }
+        let testInResults = games.resumable.contains { trace.isTarget($0.route.group.id) }
+        let testForReview = games.review.contains { trace.isTarget($0.scope.groupID) }
         let testVisible = visible.contains { trace.isTarget($0.route.group.id) }
-        let outcome = if testVisible { "visible" } else if testInResults { "excluded by screen · group scope no longer matches memory" } else { "absent from the last journal scan" }
-        return "Resume screen · showing \(visible.count) of \(items.count) loaded row(s) · test group \(outcome) · memory \(GroupAccountLaunchDiagnostic.groupSummary(model.groups))"
+        let outcome = if testForReview { "available for review" } else if testVisible { "visible" } else if testInResults { "excluded by screen · group scope no longer matches memory" } else { "absent from the last journal scan" }
+        return "Resume screen · \(visible.count) resumable · \(games.review.count) for review · test group \(outcome) · memory \(GroupAccountLaunchDiagnostic.groupSummary(model.groups))"
     }
 
     private func load() {
         do {
-            items = try model.resumableGames()
+            games = try model.savedGames()
             loadFailed = false
         } catch {
-            items = []
+            games = GroupsModel.SavedGames()
             loadFailed = true
         }
         loadedAccount = model.scoringAccount
+        loadedSession = model.accountGeneration
+        loadedJournal = model.gameSync.changeID
     }
 }
 
@@ -160,6 +211,15 @@ private struct GroupAccountDiagnosticView: View {
     private var nextLaunchMode: GroupAccountLaunchDiagnostic.Mode = .off
     private let diagnostic = GroupAccountLaunchDiagnostic.shared
     @State private var diskCacheSummary = "Checking…"
+    @State private var copiedRefreshTrace = false
+
+    private var visibleTraceEvents: [GroupAccountLaunchDiagnostic.TraceEvent] {
+        diagnostic.traceEvents.filter { event in
+            if let scope = event.journalScope { return model.canShowJournalMetadata(scope) }
+            if let account = event.scoringAccount { return model.scoringAccount == account }
+            return true
+        }
+    }
 
     var body: some View {
         List {
@@ -179,12 +239,25 @@ private struct GroupAccountDiagnosticView: View {
                 ))
             }
             if diagnostic.mode != .off {
+                Section("Refresh Diagnostics") {
+                    Text(diagnostic.refreshTimeline.summary ?? "Waiting for a refresh attempt.")
+                        .font(.footnote)
+                    Button(copiedRefreshTrace ? "Copy Refresh Trace Again" : "Copy Refresh Trace",
+                           systemImage: "doc.on.doc") {
+                        UIPasteboard.general.setItems(
+                            [[UTType.utf8PlainText.identifier: diagnostic.refreshTimeline.export]],
+                            options: [.localOnly: true]
+                        )
+                        copiedRefreshTrace = true
+                    }
+                    .disabled(diagnostic.refreshTimeline.entries.isEmpty)
+                }
                 Section("Current Groups State") {
                     LabeledContent("In Memory", value: GroupAccountLaunchDiagnostic.groupSummary(model.groups))
                     LabeledContent("Disk Cache on Read", value: diskCacheSummary)
                 }
                 Section {
-                    ForEach(diagnostic.traceEvents) { event in
+                    ForEach(visibleTraceEvents) { event in
                         Text("\(event.id). \(event.text)").font(.footnote).textSelection(.enabled)
                     }
                 } header: {
@@ -229,9 +302,16 @@ private struct GroupAccountDiagnosticView: View {
     }
 }
 
-private enum GroupSheet: String, Identifiable {
-    case create, join
-    var id: String { rawValue }
+private enum GroupSheet: Identifiable {
+    case create(GroupsModel.GroupCreationContext?)
+    case join
+
+    var id: String {
+        switch self {
+        case .create: "create"
+        case .join: "join"
+        }
+    }
 }
 
 private struct CreateGroupView: View {
@@ -240,7 +320,11 @@ private struct CreateGroupView: View {
     @State private var displayName = ""
     @State private var groupID = UUID()
     @State private var attempted = false
+    @State private var isSubmitting = false
+    @State private var submissionIssue: String?
     let model: GroupsModel
+    let context: GroupsModel.GroupCreationContext?
+    private var eligibilityIssue: GroupsModel.GroupCreationIssue? { model.groupCreationIssue(for: context) }
     private var trimmedDisplayName: String { GroupMemberDisplayName.trimmed(displayName) }
     private var isDisplayNameValid: Bool {
         trimmedDisplayName.isEmpty || GroupMemberDisplayName.visibleName(trimmedDisplayName) != nil
@@ -251,36 +335,50 @@ private struct CreateGroupView: View {
             Form {
                 TextField("Group name", text: $name)
                     .textInputAutocapitalization(.words)
-                    .disabled(attempted)
+                    .disabled(attempted || isSubmitting)
                 TextField("Your display name (optional)", text: $displayName)
                     .textContentType(.nickname)
                     .textInputAutocapitalization(.words)
-                    .disabled(attempted)
+                    .disabled(attempted || isSubmitting)
                 if !isDisplayNameValid {
                     Text("Use one line of up to \(GroupMemberDisplayName.maximumLength) characters.")
                         .foregroundStyle(.secondary)
                 }
                 Text("New members can request to join. You approve each request.")
                     .foregroundStyle(.secondary)
-                GroupActionStatus(model: model)
+                if isSubmitting {
+                    ProgressView("Creating group…")
+                } else if let issue = eligibilityIssue?.errorDescription ?? submissionIssue {
+                    Text(issue).foregroundStyle(.secondary)
+                }
             }
             .navigationTitle("Create Group")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(isSubmitting)
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(attempted ? "Retry" : "Create") {
+                        guard !isSubmitting else { return }
+                        isSubmitting = true
                         attempted = true
-                        model.actionIssue = nil
+                        submissionIssue = nil
                         Task {
-                            if await model.create(name, displayName: displayName, id: groupID) { dismiss() }
+                            defer { isSubmitting = false }
+                            do {
+                                try await model.create(name, displayName: displayName, id: groupID, context: context)
+                                dismiss()
+                            } catch {
+                                submissionIssue = GroupsModel.message(for: error)
+                            }
                         }
                     }
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                              !isDisplayNameValid || model.isWorking || model.isRefreshing)
+                              !isDisplayNameValid || isSubmitting || eligibilityIssue != nil)
                 }
             }
-            .interactiveDismissDisabled(model.isWorking)
+            .interactiveDismissDisabled(isSubmitting)
         }
     }
 }

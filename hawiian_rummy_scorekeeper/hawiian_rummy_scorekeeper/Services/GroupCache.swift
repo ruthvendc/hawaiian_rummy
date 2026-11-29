@@ -9,6 +9,7 @@ struct GroupCacheSnapshot: Codable, Equatable {
     var memberNameDrafts: [UUID: String]?
     var groupDetails: [UUID: CachedGroupDetails]?
     var groupRosters: [UUID: CachedGroupRoster]?
+    var membershipDenials: [String: Set<String>]?
 }
 
 struct CachedGroupRoster: Codable, Equatable {
@@ -67,7 +68,13 @@ struct GroupCache {
     func load(account: String) throws -> GroupCacheSnapshot {
         let context = ModelContext(container)
         guard let entry = try entry(for: account, in: context) else { return GroupCacheSnapshot() }
-        return try JSONDecoder().decode(GroupCacheSnapshot.self, from: entry.payload)
+        let snapshot = try JSONDecoder().decode(GroupCacheSnapshot.self, from: entry.payload)
+        if let markers = snapshot.membershipDenials,
+           !markers.allSatisfy({ GroupMembershipDenialStore.isKey($0.key) &&
+                                $0.value.allSatisfy(GroupMembershipDenialStore.isKey) }) {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return snapshot
     }
 
     func save(_ snapshot: GroupCacheSnapshot, account: String) throws {

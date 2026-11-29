@@ -13,6 +13,8 @@ final class GroupGameSyncCoordinator {
         let load: () async throws -> (game: GroupGameSnapshot, access: GroupRosterAccess)
         let receipt: (GroupGameOperation) async throws -> GroupGameReceipt?
         let submit: (GroupGameOperation) async throws -> GroupGameReceipt
+        var noteAccessFailure: (Error) -> Bool = { _ in true }
+        var scopeAllowed: () -> Bool = { true }
     }
 
     private struct Backoff {
@@ -72,7 +74,8 @@ final class GroupGameSyncCoordinator {
             nextRetry = nil
             do {
                 for job in try makeJobs() {
-                    guard canContinue(job, automatic: true) else { break }
+                    guard !Task.isCancelled, !automaticReplayPaused, job.isCurrent() else { break }
+                    guard job.scopeAllowed() else { continue }
                     if let next = await run(job, automatic: true), canContinue(job, automatic: true) {
                         // Keep a deadline observed by the worker even if it has already passed.
                         nextRetry = min(nextRetry ?? next, next)
@@ -123,14 +126,20 @@ final class GroupGameSyncCoordinator {
                 let saved = try job.journal.checkpoint(live.game, access: live.access, operationID: committed.request.id)
                 backoff[scope] = nil
                 journalChanged()
-                trace(entry, "Checkpoint at revision \(live.game.header.version.revision) · \(saved?.operations.count ?? 0) remaining\(saved?.needsReview == true ? " · stopped for review" : "")")
+                trace(saved ?? entry, "Checkpoint at revision \(live.game.header.version.revision) · \(saved?.operations.count ?? 0) remaining")
                 if oneOperation { return nil }
             }
         } catch is CancellationError {
             return nil
         } catch {
-            guard job.isCurrent() else { return nil }
+            guard !Task.isCancelled, job.isCurrent(), job.scopeAllowed() else { return nil }
             if Self.requiresReview(error) {
+                if case GroupRosterError.accessLost = error {
+                    // A reply for an operation that has already moved on cannot change authorization.
+                    guard let operationID, let entry = try? job.journal.load(),
+                          !entry.needsReview, entry.operations.first?.request.id == operationID else { return nil }
+                }
+                guard job.noteAccessFailure(error) else { return nil }
                 do {
                     if let saved = try job.journal.flagForReview(operationID: operationID, hide: Self.hidesGame(error)) {
                         trace(saved, "Stopped for review · \(GroupAccountLaunchDiagnostic.errorCode(error))")
@@ -210,7 +219,7 @@ final class GroupGameSyncCoordinator {
     }
 
     private func canContinue(_ job: Job, automatic: Bool) -> Bool {
-        !Task.isCancelled && job.isCurrent() && (!automatic || !automaticReplayPaused)
+        !Task.isCancelled && job.isCurrent() && job.scopeAllowed() && (!automatic || !automaticReplayPaused)
     }
 
     private func requireCurrent(_ job: Job, automatic: Bool) throws {

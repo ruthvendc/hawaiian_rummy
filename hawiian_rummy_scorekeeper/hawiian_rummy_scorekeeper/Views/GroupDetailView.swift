@@ -5,6 +5,7 @@ import SwiftUI
 struct GroupDetailView: View {
     let group: GroupSummary
     let model: GroupsModel
+    @State private var viewingAccount: String?
     @State private var details: GroupDetails?
     @State private var refreshIssue: String?
     @State private var isLoading = false
@@ -12,88 +13,115 @@ struct GroupDetailView: View {
     @State private var confirmation: Confirmation?
     @State private var nameEditor: DisplayNameEditor?
 
+    init(group: GroupSummary, model: GroupsModel) {
+        self.group = group
+        self.model = model
+        _viewingAccount = State(initialValue: model.account)
+    }
+
+    private var canView: Bool {
+        viewingAccount != nil && viewingAccount == model.account && model.containsGroup(group)
+    }
+
     var body: some View {
         List {
-            Section {
-                SectionIntroCard(title: group.name, subtitle: group.isOwner ? "You own this group" : "You’re a member", icon: "person.3.fill")
-                    .listRowBackground(Color.clear)
-                if let url = details?.invitationURL {
-                    ShareLink(item: url) { Label("Share Invitation Link", systemImage: "square.and.arrow.up") }
-                    Text("The owner must approve anyone who requests access.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                } else if details != nil {
-                    Text("The invitation link is unavailable. Pull down to refresh.")
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Section {
-                NavigationLink {
-                    GroupPlayersView(group: group, model: model)
-                } label: {
-                    Label("Players", systemImage: "person.2.fill")
-                }
-                NavigationLink {
-                    GroupGameHistoryView(group: group, model: model)
-                } label: {
-                    Label("Games", systemImage: "rectangle.stack")
-                }
-            }
-            if let details {
-                membersSection(details)
-                if group.isOwner { requestsSection(details) }
+            if canView {
                 Section {
-                    Button(group.isOwner ? "Delete Group" : "Leave Group", role: .destructive) {
-                        confirmation = .removeGroup(isOwner: group.isOwner)
+                    SectionIntroCard(title: group.name, subtitle: group.isOwner ? "You own this group" : "You’re a member", icon: "person.3.fill")
+                        .listRowBackground(Color.clear)
+                    if let url = details?.invitationURL {
+                        ShareLink(item: url) { Label("Share Invitation Link", systemImage: "square.and.arrow.up") }
+                        Text("The owner must approve anyone who requests access.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else if details != nil {
+                        Text("The invitation link is unavailable. Pull down to refresh.")
+                            .foregroundStyle(.secondary)
                     }
                 }
-            } else if let saved = model.cachedDetails(for: group) {
-                Section("Members") {
-                    ForEach(saved.members) { member in
-                        GroupMemberLabel(name: member.name, role: member.role)
+                Section {
+                    NavigationLink {
+                        GroupPlayersView(group: group, model: model)
+                    } label: {
+                        Label("Players", systemImage: "person.2.fill")
                     }
-                    Text("Showing saved members. Connect and refresh for current membership.")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Text("Last updated \(saved.savedAt.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    NavigationLink {
+                        GroupGameHistoryView(group: group, model: model)
+                    } label: {
+                        Label("Games", systemImage: "rectangle.stack")
+                    }
                 }
-            }
-            Section {
-                Button("Refresh Group") { Task { await reload() } }
-                    .disabled(isLoading)
-                if isLoading { ProgressView("Refreshing group…") }
-                if let issue = refreshIssue {
-                    Text(issue).font(.footnote).foregroundStyle(.secondary)
+                if let details {
+                    membersSection(details)
+                    if group.isOwner { requestsSection(details) }
+                    Section {
+                        Button(group.isOwner ? "Delete Group" : "Leave Group", role: .destructive) {
+                            confirmation = .removeGroup(isOwner: group.isOwner)
+                        }
+                    }
+                } else if let saved = model.cachedDetails(for: group) {
+                    Section("Members") {
+                        ForEach(saved.members) { member in
+                            GroupMemberLabel(name: member.name, role: member.role)
+                        }
+                        Text("Showing saved members. Connect and refresh for current membership.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Text("Last updated \(saved.savedAt.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
+                Section {
+                    Button("Refresh Group") { Task { await reload() } }
+                        .disabled(isLoading)
+                    if isLoading { ProgressView("Refreshing group…") }
+                    if let issue = refreshIssue {
+                        Text(issue).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                GroupActionStatus(model: model)
+            } else {
+                ContentUnavailableView("Group Unavailable", systemImage: "person.3")
             }
-            GroupActionStatus(model: model)
         }
         .disabled(model.isWorking || model.isRefreshing)
         .scrollContentBackground(.hidden)
         .background(Color.softPurpleBackground)
-        .navigationTitle(group.name)
+        .navigationTitle(canView ? group.name : "Group")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await reload() }
         .task { await reload() }
         .onChange(of: model.isRefreshing) { wasRefreshing, isRefreshing in
-            if wasRefreshing && !isRefreshing && model.groups.contains(where: { $0.id == group.id }) {
+            if wasRefreshing && !isRefreshing && canView {
                 Task { await reload() }
             }
         }
+        .onChange(of: canView) { _, allowed in
+            if allowed {
+                Task { await reload() }
+            } else {
+                reloadGeneration += 1
+                details = nil
+                isLoading = false
+                nameEditor = nil
+                confirmation = nil
+            }
+        }
         .sheet(item: $nameEditor, onDismiss: { model.actionIssue = nil }) { editor in
-            EditGroupDisplayNameView(
-                group: group, model: model, account: editor.account,
-                currentName: editor.currentName, draft: editor.draft,
-                onSave: { await reload(force: true) }
-            )
+            if canView {
+                EditGroupDisplayNameView(
+                    group: group, model: model, account: editor.account,
+                    currentName: editor.currentName, draft: editor.draft,
+                    onSave: { await reload(force: true) }
+                )
+            }
         }
         .alert(confirmation?.title ?? "", isPresented: Binding(
-            get: { confirmation != nil },
+            get: { canView && confirmation != nil },
             set: { if !$0 { confirmation = nil } }
         ), presenting: confirmation) { item in
             Button(item.button, role: .destructive) { Task { await confirm(item) } }
             Button("Cancel", role: .cancel) {}
         } message: { item in
-            Text(item.message)
+            if canView { Text(item.message) }
         }
     }
 
@@ -186,30 +214,32 @@ struct GroupDetailView: View {
     }
 
     private func reload(force: Bool = false) async {
-        guard force || !isLoading else { return }
+        guard canView, force || !isLoading else { return }
         reloadGeneration += 1
         let started = reloadGeneration
         isLoading = true
         defer { if started == reloadGeneration { isLoading = false } }
         do {
             let refreshed = try await model.details(for: group)
-            guard started == reloadGeneration else { return }
+            guard started == reloadGeneration, canView else { return }
             details = refreshed
             refreshIssue = nil
         } catch {
             guard started == reloadGeneration else { return }
             details = nil
             refreshIssue = GroupsModel.message(for: error)
-            if GroupsModel.isAccessLoss(error) { await model.refresh() }
+            if GroupsModel.isAccessLoss(error) { await model.refresh(trigger: .groupDetailAccess) }
         }
     }
 
     private func change(_ action: GroupMembershipChange) async {
+        guard canView else { return }
         model.actionIssue = nil
         if await model.changeMembership(action, group: group) { await reload(force: true) }
     }
 
     private func confirm(_ item: Confirmation) async {
+        guard canView else { return }
         switch item {
         case .revoke(let id, _): await change(.revoke(id))
         case .block(let lookup, _): await change(.block(lookup))

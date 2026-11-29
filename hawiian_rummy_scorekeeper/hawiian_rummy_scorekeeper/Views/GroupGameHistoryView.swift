@@ -10,7 +10,7 @@ struct GroupGameHistoryView: View {
         GroupGameReadScreen(group: group, model: model, title: "Games") {
             try await model.withSharedGroup(group) { repository, account in
                 let games = try await repository.gameHistory(for: group, account: account)
-                let names = games.isEmpty ? [:] : await repository.gameScorekeeperNames(for: group, account: account)
+                let names = games.isEmpty ? [:] : try await repository.gameScorekeeperNames(for: group, account: account)
                 return (games: games, scorekeepers: names)
             }
         } content: { history in
@@ -20,10 +20,15 @@ struct GroupGameHistoryView: View {
             } else {
                 Section("Group Games") {
                     ForEach(history.games) { game in
+                        let route = GroupGameRoute(group: group, gameID: game.id)
                         NavigationLink {
-                            GroupGameDetailView(route: GroupGameRoute(group: group, gameID: game.id), model: model)
+                            GroupGameDetailView(route: route, model: model)
                         } label: {
-                            GroupGameSummary(header: game, scorekeeper: history.scorekeepers[game.scorekeeperKey])
+                            if model.canShowGameHistorySummary(route) {
+                                GroupGameSummary(header: game, scorekeeper: history.scorekeepers[game.scorekeeperKey])
+                            } else {
+                                Label("Group Game", systemImage: "lock")
+                            }
                         }
                     }
                 }
@@ -35,6 +40,7 @@ struct GroupGameHistoryView: View {
 struct GroupGameSummary: View {
     let header: GroupGameHeader
     let scorekeeper: String?
+    var showsScorekeeper = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -44,8 +50,10 @@ struct GroupGameSummary: View {
                 Text("Group Game").font(.headline)
             }
             Text(header.participants.map(\.displayName).formatted(.list(type: .and)))
-            Text("Scorekeeper: \(scorekeeper ?? "Name unavailable")")
-                .font(.subheadline).foregroundStyle(.secondary)
+            if showsScorekeeper {
+                Text("Scorekeeper: \(scorekeeper ?? "Name unavailable")")
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
             Label(header.status.title, systemImage: header.status.icon)
                 .font(.subheadline).foregroundStyle(.secondary)
         }

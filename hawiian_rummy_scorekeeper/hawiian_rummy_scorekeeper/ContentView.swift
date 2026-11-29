@@ -5,7 +5,8 @@ import CloudKit
 import Network
 
 extension GroupsModel {
-    static let shared = GroupsModel(containerIdentifier: hawiian_rummy_scorekeeperApp.cloudKitContainerID)
+    static let shared = GroupsModel(containerIdentifier: hawiian_rummy_scorekeeperApp.cloudKitContainerID,
+                                    refreshDiagnostics: GroupAccountLaunchDiagnostic.activeTrace?.refreshTimeline)
 }
 #endif
 
@@ -42,15 +43,16 @@ struct ContentView: View {
             gameNight.setSceneActive(phase == .active)
             #if DEBUG
             groups.setGameSyncForeground(phase == .active)
-            if phase == .active { Task { await groups.refresh() } }
+            if phase == .active { Task { await groups.refresh(trigger: .foreground) } }
             #endif
         }
         #if DEBUG
         .task {
             let monitor = NWPathMonitor()
+            var observer = GroupsModel.NetworkPathObserver<GroupsModel.NetworkPathConfiguration>()
             for await path in monitor {
-                groups.updateDiscoveryPath(available: path.status == .satisfied)
-                Task { await groups.refresh() }
+                guard !Task.isCancelled else { break }
+                groups.receiveNetworkPath(path, observer: &observer)
             }
         }
         .task(id: shouldPollInvitations) {
@@ -68,7 +70,7 @@ struct ContentView: View {
             if groups.nativeInvitation != nil {
                 isShowingWelcome = false
                 selectedTab = 4
-                if scenePhase == .active { Task { await groups.refresh() } }
+                if scenePhase == .active { Task { await groups.refresh(trigger: .invitationDelivery) } }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
