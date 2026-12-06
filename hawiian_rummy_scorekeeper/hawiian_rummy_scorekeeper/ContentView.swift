@@ -67,6 +67,9 @@ struct ContentView: View {
                 Task { await groups.refresh(trigger: .invitationDelivery) }
             }
         }
+        .onChange(of: groupsAccess.model?.gameSync.changeID) { _, _ in
+            groupsAccess.model?.groupRecords.visibilityDidChange()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
             Task { await groupsAccess.model?.accountDidChange() }
         }

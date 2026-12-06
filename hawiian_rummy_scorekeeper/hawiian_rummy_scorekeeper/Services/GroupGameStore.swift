@@ -292,7 +292,7 @@ struct GroupGameStore {
         return (entry, try decodeHeader(entry, game: game))
     }
 
-    private func isDeleted(_ entry: GroupStoredRecord, game: UUID) throws -> Bool {
+    func isDeleted(_ entry: GroupStoredRecord, game: UUID) throws -> Bool {
         guard entry.record["deletedAt"] != nil else { return false }
         guard isRecord(entry, type: GroupRecordTypes.game, id: gameID(game), parent: root),
               entry.record["deletedAt"] is Date, let revision = entry.record["revision"] as? Int,
@@ -300,7 +300,7 @@ struct GroupGameStore {
         return true
     }
 
-    private func decodeHeader(_ entry: GroupStoredRecord, game: UUID) throws -> GroupGameHeader {
+    func decodeHeader(_ entry: GroupStoredRecord, game: UUID) throws -> GroupGameHeader {
         let record = entry.record
         guard isRecord(entry, type: GroupRecordTypes.game, id: gameID(game), parent: root),
               let creator = record["creatorKey"] as? String, Self.isDigest(creator),
@@ -327,8 +327,13 @@ struct GroupGameStore {
 
     private func fetchRound(_ number: Int, header: GroupGameHeader) async throws -> (GroupStoredRecord, GroupGameRound) {
         let id = roundID(game: header.id, number: number)
-        guard let entry = try await store.record(for: id),
-              isRecord(entry, type: GroupRecordTypes.gameRound, id: id, parent: gameID(header.id)) else {
+        guard let entry = try await store.record(for: id) else { throw GroupGameError.invalidRecord }
+        return (entry, try decodeRound(entry, number: number, header: header))
+    }
+
+    func decodeRound(_ entry: GroupStoredRecord, number: Int, header: GroupGameHeader) throws -> GroupGameRound {
+        guard isRecord(entry, type: GroupRecordTypes.gameRound,
+                       id: roundID(game: header.id, number: number), parent: gameID(header.id)) else {
             throw GroupGameError.invalidRecord
         }
         let hands = try decode([GroupGameHand].self, from: entry.record, field: "hands")
@@ -337,7 +342,7 @@ struct GroupGameStore {
             do { try GroupGameScoringTransition.validate(hand, participants: header.participants) }
             catch { throw GroupGameError.invalidRecord }
         }
-        return (entry, GroupGameRound(id: .init(gameID: header.id, number: number), hands: hands))
+        return GroupGameRound(id: .init(gameID: header.id, number: number), hands: hands)
     }
 
     private func findReceipt(

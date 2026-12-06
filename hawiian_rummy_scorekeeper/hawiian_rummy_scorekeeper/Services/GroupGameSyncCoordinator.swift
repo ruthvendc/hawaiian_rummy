@@ -14,6 +14,7 @@ final class GroupGameSyncCoordinator {
         let submit: (GroupGameOperation) async throws -> GroupGameReceipt
         var noteAccessFailure: (Error) -> Bool = { _ in true }
         var scopeAllowed: () -> Bool = { true }
+        var didCheckpoint: (GroupGameSnapshot) -> Void = { _ in }
     }
 
     private struct Backoff {
@@ -149,6 +150,7 @@ final class GroupGameSyncCoordinator {
                 let saved = try job.journal.checkpoint(live.game, access: live.access, operationID: committed.request.id)
                 backoff[scope] = nil
                 journalChanged()
+                job.didCheckpoint(live.game)
                 trace(saved ?? entry, "Checkpoint at revision \(live.game.header.version.revision) · \(saved?.operations.count ?? 0) remaining")
                 if oneOperation { return nil }
             }

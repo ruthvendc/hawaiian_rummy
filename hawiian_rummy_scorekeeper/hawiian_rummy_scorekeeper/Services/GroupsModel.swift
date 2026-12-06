@@ -152,6 +152,29 @@ final class GroupsModel {
     @ObservationIgnored private let refreshDiagnostics: GroupRefreshDiagnostics?
     @ObservationIgnored private let refreshOperations: RefreshOperations?
     let gameSync = GroupGameSyncCoordinator()
+    @ObservationIgnored private(set) lazy var groupRecords = GroupRecordsModel(
+        context: { [weak self] in self?.recordsContext(for: $0) },
+        load: { [weak self] group, context, isCurrent, noteRemovedGames in
+            guard let self else { throw CancellationError() }
+            return try await self.withSharedGroup(group, session: context.identity.accountGeneration, isCurrent: isCurrent) {
+                try await $0.groupRecordsHistory(for: group, account: $1, noteRemovedGames: noteRemovedGames)
+            }
+        },
+        canShow: { [weak self] group, contributors in
+            guard let self, self.recordsContext(for: group) != nil else { return false }
+            return contributors.allSatisfy { self.canShowGameHistorySummary(.init(group: group, gameID: $0)) }
+        }
+    )
+
+    private func recordsContext(for group: GroupSummary) -> GroupRecordsModel.Context? {
+        guard let account, scoringAccount == account, containsGroup(group) else { return nil }
+        let namespace = journalNamespace(account)
+        let scope = GroupMembershipDenialStore.canonicalScope(group.scope, in: namespace)
+        return .init(identity: .init(namespace: namespace, group: scope, accountGeneration: generation,
+                                     membershipGeneration: membershipRevision(group.scope, namespace: namespace).decision),
+                     pathGeneration: discoveryPathGeneration, foregroundGeneration: gameReviewForegroundGeneration,
+                     isOnline: hasDiscoveryPath, isForeground: gameSyncForeground)
+    }
     private var gameSyncForeground = false
     private var gameReviewForegroundGeneration = UUID()
     private let containerIdentifier: String
@@ -298,6 +321,7 @@ final class GroupsModel {
         discoveryPathGeneration = UUID()
         onlineVerifiedKeys.removeAll()
         discoveryRefreshQueued = true
+        groupRecords.contextDidChange(refresh: available)
         if !available { isStale = !groups.isEmpty }
         diagnoseRefresh(.invalidated, trigger: .networkPath, cause: cause)
         diagnoseRefresh(wasQueued ? .coalesced : .queued, trigger: .networkPath,
@@ -337,6 +361,7 @@ final class GroupsModel {
     // session, then resolve the account before deciding whether its cache must be hidden.
     func prepareForAccountRefresh(cause: GroupRefreshDiagnostics.Cause = .accountNotification) {
         generation = UUID()
+        groupRecords.invalidateAccount()
         onlineVerifiedKeys.removeAll()
         scoringAccount = nil
         isRefreshing = false
@@ -456,7 +481,10 @@ final class GroupsModel {
         var stage = GroupRefreshDiagnostics.Stage.accountLookup
         var performedDiscovery = false
         defer {
-            if generation == started { isRefreshing = false }
+            if generation == started {
+                isRefreshing = false
+                groupRecords.contextDidChange(refresh: false)
+            }
             diagnostic?.finish()
             trace?.record("Refresh ended · memory \(GroupAccountLaunchDiagnostic.groupSummary(groups)) · scoring identity \(scoringAccount == nil ? "unresolved" : "resolved")")
             diagnoseRefresh(disposition, attempt: attempt, stage: stage, cause: cause, counts: counts, error: failure,
@@ -890,6 +918,7 @@ final class GroupsModel {
             cached.append(CachedGroupRoster.Player(player))
             self.saveRoster(cached, for: group)
         }
+        groupRecords.historyDidChange(group.scope)
     }
 
     private func withCloudRoster<Result>(
@@ -1102,8 +1131,11 @@ final class GroupsModel {
 
     func noteGameUnavailableForReview(_ scope: GroupGameJournal.Scope) {
         guard gameReviewContext(for: scope) != nil else { return }
-        unavailableReviewGames.insert(scope)
+        let inserted = unavailableReviewGames.insert(scope).inserted
         clearGameReviewVerification(scope)
+        if inserted {
+            groupRecords.gameBecameUnavailable(namespace: scope.namespace, group: scope.groupScope, gameID: scope.gameID)
+        }
     }
 
     func gameResolutionContext(for scope: GroupGameJournal.Scope) -> GameResolutionContext? {
@@ -1195,6 +1227,7 @@ final class GroupsModel {
                     try journal.checkpoint(live.game, access: live.access, operationID: head.request.id, reviewing: expected)
                 }
                 gameSync.journalChanged()
+                if live.game.header.status == .completed { groupRecords.historyDidChange(scope.groupScope) }
                 return saved
             }
         }
@@ -1291,6 +1324,7 @@ final class GroupsModel {
         guard reviewMembership[key]?.denied != denied else { return }
         reviewMembership[key] = ReviewMembership(denied: denied)
         if denied {
+            groupRecords.invalidateMembership(namespace: namespace, group: group)
             verifiedReviewGames = verifiedReviewGames.filter {
                 $0.namespace != namespace || ReviewMembershipKey(namespace: namespace, group: $0.groupScope) != key
             }
@@ -1303,8 +1337,10 @@ final class GroupsModel {
     }
 
     func setGameSyncForeground(_ active: Bool) {
-        if active != gameSyncForeground { gameReviewForegroundGeneration = UUID() }
+        let changed = active != gameSyncForeground
+        if changed { gameReviewForegroundGeneration = UUID() }
         gameSyncForeground = active
+        groupRecords.contextDidChange(refresh: changed && active)
         requestGameSync()
     }
 
@@ -1367,6 +1403,9 @@ final class GroupsModel {
             return true
         }, scopeAllowed: { [weak self] in
             self?.permitsGroup(scope.groupScope, namespace: scope.namespace) == true
+        }, didCheckpoint: { [weak self] snapshot in
+            guard snapshot.header.status == .completed else { return }
+            self?.groupRecords.historyDidChange(scope.groupScope)
         })
     }
 
@@ -1461,7 +1500,7 @@ final class GroupsModel {
 
     func withSharedGroup<Result>(
         _ group: GroupSummary, session: UUID? = nil, gameID: UUID? = nil,
-        operation: (GroupRepository, String) async throws -> Result
+        isCurrent: () -> Bool = { true }, operation: (GroupRepository, String) async throws -> Result
     ) async throws -> Result {
         if let session, session != generation { throw GroupRepositoryError.accountChanged }
         try Task.checkCancellation()
@@ -1491,7 +1530,7 @@ final class GroupsModel {
                 _ = try await self.repository.roster(for: group, account: account).authorize()
                 throw error
             }
-        }, isCurrent: { !Task.isCancelled }) { _ in }
+        }, isCurrent: { isCurrent() && !Task.isCancelled }) { _ in }
     }
 
     private func saveRoster(_ players: [CachedGroupRoster.Player], for group: GroupSummary) {
@@ -1840,6 +1879,7 @@ final class GroupsModel {
         generation = UUID()
         account = nil
         scoringAccount = nil
+        groupRecords.invalidateAccount()
         snapshot = GroupCacheSnapshot()
         groupCacheWasRead = false
         deniedKeys.removeAll()

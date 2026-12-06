@@ -26,6 +26,10 @@ xcrun --sdk macosx swiftc -D DEBUG -default-isolation MainActor \
     "$source_dir/Services/GroupCloudStore.swift" \
     "$source_dir/Services/GroupRosterCloudStore.swift" \
     "$source_dir/Services/GroupsModel.swift" \
+    "$source_dir/Services/GroupRecordsModel.swift" \
+    "$source_dir/Services/GroupRecordsHistoryLoader.swift" \
+    "$source_dir/Services/RecordsStatistics.swift" \
+    "$source_dir/Services/GroupRecordsAdapter.swift" \
     "$source_dir/Services/GroupGameSetupModel.swift" \
     "$project_dir/Tests/GroupsFoundationChecks.swift" \
     "$project_dir/Tests/GroupManagementChecks.swift" \

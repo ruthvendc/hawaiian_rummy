@@ -734,8 +734,12 @@ struct GroupRepository {
         return requester
     }
 
+    static func databaseScope(for group: GroupSummary) -> CKDatabase.Scope {
+        group.isOwner ? .private : .shared
+    }
+
     private func database(for group: GroupSummary) -> CKDatabase {
-        group.isOwner ? container.privateCloudDatabase : container.sharedCloudDatabase
+        container.database(with: Self.databaseScope(for: group))
     }
 
     private func rootID(for group: GroupSummary) -> CKRecord.ID {
