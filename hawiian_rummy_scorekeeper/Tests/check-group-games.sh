@@ -34,6 +34,8 @@ xcrun --sdk macosx swiftc -D DEBUG -default-isolation MainActor \
     "$source_dir/Services/RecordsStatistics.swift" \
     "$source_dir/Services/LifetimeRecords.swift" \
     "$source_dir/Services/GroupRecordsAdapter.swift" \
+    "$source_dir/Views/RecordsPresentation.swift" \
+    "$project_dir/Tests/RecordsPresentationChecks.swift" \
     "$project_dir/Tests/GroupGameChecks.swift" \
     "$project_dir/Tests/GroupGameReviewChecks.swift" \
     "$project_dir/Tests/GroupRecordsChecks.swift" \

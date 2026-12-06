@@ -59,6 +59,7 @@ struct SectionIntroCard: View {
     let title: String
     let subtitle: String
     let icon: String
+    var subtitleColor: Color? = nil
 
     var body: some View {
         HStack(spacing: 14) {
@@ -69,7 +70,8 @@ struct SectionIntroCard: View {
                 .background(Color.grammyLavender.opacity(0.78), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.headline)
-                Text(subtitle).font(.subheadline).foregroundStyle(.secondary)
+                Text(subtitle).font(.subheadline)
+                    .foregroundStyle(subtitleColor.map { AnyShapeStyle($0) } ?? AnyShapeStyle(.secondary))
             }
             Spacer(minLength: 0)
         }

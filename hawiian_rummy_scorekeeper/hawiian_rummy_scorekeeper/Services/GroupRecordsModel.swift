@@ -94,6 +94,11 @@ final class GroupRecordsModel {
         return visible.contributors.isEmpty ? .empty(visible) : .available(visible)
     }
 
+    func state(for scope: GroupSummary.Scope) -> State {
+        guard active?.scope == scope else { return .inactive }
+        return state
+    }
+
     func activate(_ group: GroupSummary?) {
         guard active?.scope != group?.scope else { return }
         cancel()
@@ -103,9 +108,9 @@ final class GroupRecordsModel {
         start()
     }
 
-    func refresh() async {
-        start()
-        await request?.task.value
+    func refresh(for scope: GroupSummary.Scope? = nil) async {
+        if let scope, active?.scope != scope { return }
+        await start()?.value
     }
 
     /// Foreground and network changes should call this after the owning model updates its context.

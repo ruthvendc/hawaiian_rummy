@@ -234,6 +234,15 @@ final class GroupsModel {
         let namespace = journalNamespace(account)
         return snapshot.groups.filter { permitsGroup($0.scope, namespace: namespace) }
     }
+    var recordsNamespace: GroupGameJournal.Namespace? {
+        guard let account, scoringAccount == account else { return nil }
+        return journalNamespace(account)
+    }
+
+    func recordsAccessWasLost(in namespace: GroupGameJournal.Namespace, group: GroupSummary.Scope) -> Bool {
+        isReviewMembershipDenied(namespace, group: group)
+    }
+
     var accountGeneration: UUID { generation }
     var hasDiscoveryPath: Bool { discoveryPathAvailable == true }
     var gameCreationSession: GameCreationSession? {

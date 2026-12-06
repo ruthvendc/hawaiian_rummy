@@ -79,8 +79,23 @@ struct ContentView: View {
 private struct MainTabView: View {
     let groupsAccess: GroupsAccess
     @Binding var selectedTab: Int
+    @State private var recordsChoice: RecordsScopeSelection.GroupChoice?
+    @State private var recordsAccessWasLost = false
+
+    private struct RecordsActivation: Equatable {
+        let resolution: RecordsScopeSelection.Resolution
+        let visible: Bool
+    }
 
     var body: some View {
+        let groups = groupsAccess.model
+        let namespace = groups?.recordsNamespace
+        let eligible = namespace == nil ? [] : groups?.groups ?? []
+        let denied = recordsChoice.map { groups?.recordsAccessWasLost(in: $0.namespace, group: $0.scope) == true }
+        let resolution = RecordsScopeSelection.resolve(recordsChoice, namespace: namespace, eligible: eligible,
+                                                       denied: denied ?? false)
+        let activation = RecordsActivation(resolution: resolution, visible: selectedTab == 3)
+
         TabView(selection: $selectedTab) {
             HomeView(groups: groupsAccess.model)
                 .tabItem { Label("Home", systemImage: "house.fill") }
@@ -91,9 +106,15 @@ private struct MainTabView: View {
             PlayersView()
                 .tabItem { Label("Players", systemImage: "person.2.fill") }
                 .tag(2)
-            LifetimeLeaderboardView()
-                .tabItem { Label("Records", systemImage: "trophy.fill") }
-                .tag(3)
+            LifetimeLeaderboardView(
+                destination: resolution.destination,
+                options: RecordsScopeSelection.options(namespace: namespace, eligible: eligible),
+                groupRecords: groups?.groupRecords,
+                accessLost: recordsAccessWasLost || resolution.lostAccess,
+                select: selectRecordsScope
+            )
+            .tabItem { Label("Records", systemImage: "trophy.fill") }
+            .tag(3)
             Group {
                 if let groups = groupsAccess.model {
                     GroupsView(model: groups)
@@ -119,6 +140,23 @@ private struct MainTabView: View {
         }
         .toolbarBackground(Color.softPurpleBackground, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
+        .onChange(of: activation, initial: true) { _, current in
+            if current.resolution.shouldClearSelection {
+                recordsChoice = nil
+                recordsAccessWasLost = current.resolution.lostAccess
+            }
+            groupsAccess.model?.groupRecords.activate(current.resolution.activeGroup(recordsVisible: current.visible))
+        }
+        .onDisappear { groupsAccess.model?.groupRecords.activate(nil) }
+    }
+
+    private func selectRecordsScope(_ choice: RecordsScopeSelection.GroupChoice?) {
+        if let choice {
+            guard let groups = groupsAccess.model, groups.recordsNamespace == choice.namespace,
+                  groups.groups.contains(where: { $0.scope == choice.scope }) else { return }
+        }
+        recordsAccessWasLost = false
+        recordsChoice = choice
     }
 }
 

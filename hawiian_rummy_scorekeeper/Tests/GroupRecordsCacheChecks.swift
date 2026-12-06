@@ -77,6 +77,9 @@ enum GroupRecordsCacheChecks {
         try await f.waitFor(1)
         f.model.activate(f.second)
         try await f.waitFor(2)
+        await f.model.refresh(for: f.first.scope)
+        try check(f.model.state(for: f.first.scope) == .inactive && f.starts == 2,
+                  "A previous scope can neither read a state nor refresh the active group")
         f.complete(1, with: .success(f.history(f.first, games: [UUID()])))
         await Task.yield()
         try check(f.model.state == .loading(previous: nil), "Late results from the previous group cannot populate the current scope")

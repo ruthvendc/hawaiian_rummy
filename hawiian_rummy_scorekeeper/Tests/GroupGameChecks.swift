@@ -5,6 +5,7 @@ import SwiftData
 @main
 struct GroupGameChecks {
     static func main() async throws {
+        try RecordsPresentationChecks.run()
         try GroupRecordsChecks.run()
         try await GroupRecordsHistoryChecks.run()
         try personalScoresheet()
