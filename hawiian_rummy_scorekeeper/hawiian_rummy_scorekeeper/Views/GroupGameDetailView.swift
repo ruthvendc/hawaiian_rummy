@@ -29,21 +29,7 @@ struct GroupGameDetailView: View {
             if scoring.canView && scoring.hasWorkToReview {
                 conflictContent
             } else if scoring.canPresentOrdinaryGame {
-                Section {
-                    SectionIntroCard(title: route.group.name, subtitle: "Shared scores", icon: "rectangle.stack")
-                        .listRowBackground(Color.clear)
-                }
-                GroupGameConnectionStatus(scoring: scoring, checkingConnection: hasPath == nil)
-                if scoring.canShowGame && scoring.draft != nil {
-                    Button("Resume Score Entry") { showingScoreEntry = true }
-                }
-                if scoring.isDeleted {
-                    ContentUnavailableView("Game Permanently Deleted", systemImage: "trash")
-                } else if !scoring.canShowGame {
-                    ContentUnavailableView("Game Unavailable", systemImage: "rectangle.stack")
-                } else if let detail = scoring.detail {
-                    gameContent(detail.game, scorekeeper: detail.scorekeeperName, readOnly: !detail.canScore)
-                }
+                ordinaryContent
             } else if scoring.canView {
                 if let issue = scoring.loadIssue { Text(issue) } else { ProgressView("Loading scores…") }
             } else {
@@ -53,6 +39,10 @@ struct GroupGameDetailView: View {
         }
         .background(Color.softPurpleBackground)
         .scrollContentBackground(.hidden)
+        .contentMargins(.top, ordinaryActiveGame == nil ? nil : 8, for: .scrollContent)
+        .toolbarBackground(Color.softPurpleBackground, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        .keepsScreenOnDuringGameplay(available: ordinaryActiveGame != nil)
         .navigationTitle("Group Game")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await scoring.refresh(forceConflictRead: true) }
@@ -116,6 +106,37 @@ struct GroupGameDetailView: View {
         }
     }
 
+    private var ordinaryActiveGame: GroupGameScoring.Detail? {
+        guard scoring.canPresentOrdinaryGame, scoring.canShowGame,
+              let detail = scoring.detail, detail.game.header.status == .inProgress,
+              !detail.game.rounds.isEmpty else { return nil }
+        return detail
+    }
+
+    @ViewBuilder private var ordinaryContent: some View {
+        if let detail = ordinaryActiveGame, let round = detail.game.rounds.last {
+            activeGameRow(detail.game, round: round, scorekeeper: detail.scorekeeperName,
+                          readOnly: !detail.canScore || scoring.showsPreviouslyConfirmedScores,
+                          previouslyConfirmed: scoring.showsPreviouslyConfirmedScores)
+        } else {
+            Section {
+                SectionIntroCard(title: route.group.name, subtitle: "Shared scores", icon: "rectangle.stack")
+                    .listRowBackground(Color.clear)
+            }
+            GroupGameConnectionStatus(scoring: scoring, checkingConnection: hasPath == nil)
+            if scoring.canShowGame && scoring.draft != nil {
+                Button("Resume Score Entry") { showingScoreEntry = true }
+            }
+            if scoring.isDeleted {
+                ContentUnavailableView("Game Permanently Deleted", systemImage: "trash")
+            } else if !scoring.canShowGame {
+                ContentUnavailableView("Game Unavailable", systemImage: "rectangle.stack")
+            } else if let detail = scoring.detail {
+                gameContent(detail.game, scorekeeper: detail.scorekeeperName, readOnly: !detail.canScore)
+            }
+        }
+    }
+
     private func manageGame(_ header: GroupGameHeader) -> some View {
         Menu {
             if header.status == .inProgress {
@@ -132,6 +153,7 @@ struct GroupGameDetailView: View {
         } label: {
             Label("Manage Game", systemImage: "ellipsis.circle")
                 .labelStyle(.titleAndIcon)
+                .frame(minHeight: 44, alignment: .leading)
         }
         .disabled(!scoring.canManage)
     }
@@ -199,47 +221,39 @@ struct GroupGameDetailView: View {
     @ViewBuilder private func gameContent(
         _ game: GroupGameSnapshot, scorekeeper: String? = nil, readOnly: Bool, previouslyConfirmed: Bool = false
     ) -> some View {
-        Section {
-            if previouslyConfirmed {
-                Label("Last confirmed shared scores", systemImage: "clock")
-            }
-            GroupGameSummary(header: game.header, scorekeeper: scorekeeper,
-                             showsScorekeeper: !previouslyConfirmed && !scoring.hasWorkToReview)
-            if game.header.status == .inProgress && readOnly {
-                Label(scoring.hasWorkToReview ? "Read only" : "Read only · Assigned scorekeeper can edit", systemImage: "lock")
-                    .foregroundStyle(.secondary)
-            }
-            if let header = scoring.managementHeader {
-                manageGame(header)
-            }
-        }
         if game.header.status == .inProgress, let round = game.rounds.last {
-            currentRound(round)
-        }
-        Section {
-            GroupGameStandings(rows: game.standings())
-        } header: {
-            switch game.header.status {
-            case .inProgress: Text("Overall Standings")
-            case .completed: Text("Final Standings")
-            case .cancelled: Text("Standings at Cancellation")
+            activeGameRow(game, round: round, scorekeeper: scorekeeper, readOnly: readOnly,
+                          previouslyConfirmed: previouslyConfirmed)
+        } else {
+            Section {
+                if previouslyConfirmed {
+                    Label("Last confirmed shared scores", systemImage: "clock")
+                }
+                GroupGameSummary(header: game.header, scorekeeper: scorekeeper,
+                                 showsScorekeeper: !previouslyConfirmed && !scoring.hasWorkToReview)
+                if let header = scoring.managementHeader {
+                    manageGame(header)
+                }
             }
-        } footer: {
-            if game.header.status != .cancelled { Text("Lowest total across all rounds wins.") }
-        }
-        ForEach(game.rounds) { round in
-            Section("Round \(round.id.number) Scores") {
-                if round.hands.isEmpty {
-                    Text("No scores entered").foregroundStyle(.secondary)
-                } else {
-                    GroupGameStandings(rows: game.standings(round: round))
-                    ForEach(round.hands, id: \.number) { hand in
-                        GroupGameHandScores(hand: hand, participants: game.header.participants)
-                        if scoring.canStartChange && (round.id != game.rounds.last?.id || hand.number != round.hands.last?.number) {
-                            Button("Edit Hand \(hand.number)") {
-                                scoring.beginScores(round: round.id.number, hand: hand.number)
-                            }
-                            .accessibilityLabel("Edit round \(round.id.number), hand \(hand.number)")
+            Section {
+                GroupGameStandings(rows: game.standings())
+            } header: {
+                switch game.header.status {
+                case .inProgress: Text("Overall Standings")
+                case .completed: Text("Final Standings")
+                case .cancelled: Text("Standings at Cancellation")
+                }
+            } footer: {
+                if game.header.status != .cancelled { Text("Lowest total across all rounds wins.") }
+            }
+            ForEach(game.rounds) { round in
+                Section("Round \(round.id.number) Scores") {
+                    if round.hands.isEmpty {
+                        Text("No scores entered").foregroundStyle(.secondary)
+                    } else {
+                        GroupGameStandings(rows: game.standings(round: round))
+                        ForEach(round.hands, id: \.number) { hand in
+                            GroupGameHandScores(hand: hand, participants: game.header.participants)
                         }
                     }
                 }
@@ -247,36 +261,137 @@ struct GroupGameDetailView: View {
         }
     }
 
-    private func currentRound(_ round: GroupGameRound) -> some View {
+    private func activeGameRow(
+        _ game: GroupGameSnapshot, round: GroupGameRound, scorekeeper: String?, readOnly: Bool, previouslyConfirmed: Bool
+    ) -> some View {
         let next = LevelDefinition.all.dropFirst(round.hands.count).first
-        return Section("Current Round") {
+        let canEdit = !readOnly && scoring.canStartChange
+        return VStack(alignment: .leading, spacing: 18) {
+            activeGameSummary(game.header, scorekeeper: scorekeeper, readOnly: readOnly,
+                              previouslyConfirmed: previouslyConfirmed)
+            if !scoring.hasWorkToReview {
+                KeepScreenOnToggle()
+            }
             if let next {
                 LevelMissionCard(roundNumber: round.id.number, handNumber: next.number, definition: next)
-                    .listRowBackground(Color.clear)
-                if scoring.canStartChange {
-                    Button("Enter Scores", systemImage: "square.and.pencil") {
+            } else {
+                Text("Round \(round.id.number) complete!").font(.title.bold())
+            }
+            if scoring.canPresentOrdinaryGame && scoring.canShowGame && scoring.draft != nil {
+                Button("Resume Score Entry") { showingScoreEntry = true }
+                    .buttonStyle(.bordered)
+            } else if canEdit {
+                if let next {
+                    EnterGameplayScoresButton {
                         scoring.beginScores(round: round.id.number, hand: next.number)
                     }
-                }
-            } else {
-                Text("Round \(round.id.number) complete").font(.headline)
-                if scoring.canStartChange, let version = scoring.editVersion {
-                    Button("Play Another Round", systemImage: "arrow.clockwise") {
+                } else if let version = scoring.editVersion {
+                    Button {
                         Task { await scoring.advance(from: version) }
+                    } label: {
+                        Label("Play Another Round", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(.borderedProminent).controlSize(.large)
                 }
             }
-            if scoring.canStartChange, let version = scoring.editVersion {
-                if let previous = round.hands.last {
-                    Button("Edit Previous Hand") {
-                        scoring.beginScores(round: round.id.number, hand: previous.number)
-                    }
-                }
+            GameplayStandingsCard.currentRound(GameplayStanding.group(game, round: round))
+            GroupGameplayScoresheet(game: game)
+            if canEdit {
+                correctionActions(game, currentRound: round)
+            }
+            GameplayStandingsCard(title: "Overall Standings", detail: "Lowest total across all rounds wins.",
+                                  standings: GameplayStanding.group(game))
+            if canEdit, let version = scoring.editVersion {
                 Button("End Game", role: .destructive) {
                     confirmation = .end(version)
                     confirming = true
                 }
+                .frame(maxWidth: .infinity)
+                .buttonStyle(.bordered)
             }
+        }
+        .padding(.vertical, 8)
+        .listRowInsets(EdgeInsets())
+        .listRowBackground(Color.clear)
+    }
+
+    private func activeGameSummary(
+        _ header: GroupGameHeader, scorekeeper: String?, readOnly: Bool, previouslyConfirmed: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            activeGameIdentity(header)
+            if previouslyConfirmed {
+                Label("Last confirmed shared scores", systemImage: "clock")
+            } else if !scoring.hasWorkToReview {
+                Text("Scorekeeper: \(scorekeeper ?? "Name unavailable")")
+            }
+            if readOnly {
+                Label(previouslyConfirmed || scoring.hasWorkToReview
+                      ? "Read only" : "Read only · Assigned scorekeeper can edit", systemImage: "lock")
+            }
+            if !scoring.hasWorkToReview {
+                GroupGameConnectionStatus(scoring: scoring, checkingConnection: hasPath == nil)
+            }
+        }
+        .font(.subheadline)
+    }
+
+    private func activeGameIdentity(_ header: GroupGameHeader) -> some View {
+        let identity = VStack(alignment: .leading, spacing: 4) {
+            Text(route.group.name).font(.headline)
+            if let date = header.createdAt {
+                Text(date.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption)
+                    .foregroundStyle(.primary.opacity(0.78))
+            }
+        }
+        return Group {
+            if let eligibleHeader = scoring.managementHeader {
+                let management = manageGame(eligibleHeader)
+                    .buttonStyle(.borderless)
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        identity.fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 8)
+                        management.fixedSize(horizontal: true, vertical: false)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        identity
+                        management
+                    }
+                }
+            } else {
+                identity
+            }
+        }
+    }
+
+    @ViewBuilder private func correctionActions(_ game: GroupGameSnapshot, currentRound: GroupGameRound) -> some View {
+        let previous = currentRound.hands.last?.number
+        if let previous {
+            Button("Edit Previous Hand") {
+                scoring.beginScores(round: currentRound.id.number, hand: previous)
+            }
+            .frame(maxWidth: .infinity)
+            .buttonStyle(.bordered)
+        }
+        let earlierHands = game.rounds.compactMap { round -> (number: Int, hands: [GroupGameHand])? in
+            let hands = round.hands.filter { round.id != currentRound.id || $0.number != previous }
+            return hands.isEmpty ? nil : (round.id.number, hands)
+        }
+        if !earlierHands.isEmpty {
+            Menu("Edit Other Hands") {
+                ForEach(earlierHands, id: \.number) { round in
+                    Menu("Round \(round.number)") {
+                        ForEach(round.hands, id: \.number) { hand in
+                            Button("Hand \(hand.number)") {
+                                scoring.beginScores(round: round.number, hand: hand.number)
+                            }
+                        }
+                    }
+                }
+            }
+            .buttonStyle(.bordered)
         }
     }
 }
@@ -374,24 +489,65 @@ private struct GroupGameConnectionStatus: View {
     let scoring: GroupGameScoring
     let checkingConnection: Bool
 
+    var isRoutine: Bool {
+        scoring.online && !checkingConnection && !scoring.isBusy && scoring.loadIssue == nil &&
+        scoring.changeIssue == nil && !scoring.awaitingOwnerReadback && !scoring.hasRetryRequest &&
+        scoring.syncStatus == "Synced"
+    }
+
     var body: some View {
         if scoring.isSubmitting {
             ProgressView("Saving change…")
         } else if scoring.isRefreshing || checkingConnection {
-            ProgressView("Loading scores…")
-        } else if let issue = scoring.loadIssue {
-            Text(issue).foregroundStyle(.secondary)
-        } else if !scoring.online {
-            Text(scoring.detail == nil ? "Connect to iCloud to load scores." : "Offline")
-                .foregroundStyle(.secondary)
+            ProgressView(scoring.detail == nil ? "Loading scores…" : "Refreshing scores…")
+        } else {
+            if let issue = scoring.loadIssue {
+                Label(issue, systemImage: "exclamationmark.circle")
+            }
+            if !scoring.online && (scoring.loadIssue == nil || scoring.canScore) {
+                Label(offlineMessage, systemImage: "wifi.slash")
+            }
         }
-        if let status = scoring.syncStatus { Text(status).foregroundStyle(.secondary) }
+        if let status = scoring.syncStatus {
+            if status == "Synced" {
+                if isRoutine {
+                    Label("Synced", systemImage: "checkmark.circle")
+                        .font(.caption).foregroundStyle(.primary.opacity(0.72))
+                }
+            } else {
+                Label(status, systemImage: "clock.arrow.circlepath")
+            }
+        }
         if !scoring.isBusy && scoring.awaitingOwnerReadback {
-            Text("Change saved. Refresh to see the latest scores.").foregroundStyle(.secondary)
+            Label("Change saved. Refresh to see the latest scores.", systemImage: "clock")
         }
-        if let issue = scoring.changeIssue { Text(issue).foregroundStyle(.secondary) }
+        if let issue = scoring.changeIssue {
+            Label(issue, systemImage: "exclamationmark.circle")
+        }
         if scoring.hasRetryRequest && !scoring.isSubmitting {
-            Button("Retry Change") { Task { await scoring.retry() } }.disabled(!scoring.canRetry)
+            Button("Retry Change") { Task { await scoring.retry() } }
+                .buttonStyle(.borderless)
+                .disabled(!scoring.canRetry)
+        }
+    }
+
+    private var offlineMessage: String {
+        if scoring.canScore { return "Offline · Scores save on this device" }
+        if scoring.detail == nil { return "Connect to iCloud to load scores." }
+        return "Offline"
+    }
+}
+
+private struct GroupGameplayScoresheet: View {
+    let game: GroupGameSnapshot
+
+    var body: some View {
+        if let round = game.rounds.last {
+            let currentHand = LevelDefinition.all.dropFirst(round.hands.count).first?.number
+            GameplayScoresheet(currentRound: round.id.number, currentHand: currentHand,
+                               roundNumbers: game.rounds.map(\.id.number)) { number in
+                game.rounds.first { $0.id.number == number }.map { GameplayScorecard(group: $0, in: game) }
+            }
         }
     }
 }
@@ -403,47 +559,43 @@ private struct GroupGameScoreEntryView: View {
     var body: some View {
         NavigationStack {
             if scoring.canPresentOrdinaryGame, scoring.canShowGame, let draft = scoring.draft {
-                Form {
+                let status = GroupGameConnectionStatus(scoring: scoring, checkingConnection: false)
+                let showRefresh = scoring.online && !scoring.hasLiveSnapshot && !scoring.isBusy
+                let showNotice = !status.isRoutine || showRefresh || scoring.detail?.canScore == false
+                GameplayScoreForm(round: draft.round, hand: draft.hand, isCorrection: draft.isCorrection,
+                                  canSave: scoring.canSaveDraft, canCancel: !scoring.isSubmitting,
+                                  cancel: { cancel(draft) }, save: { Task { await scoring.saveDraft() } }) {
+                    if showNotice {
+                        Section {
+                            status
+                            if showRefresh {
+                                Button("Refresh Scores") { Task { await scoring.refresh() } }
+                            }
+                            if scoring.detail?.canScore == false {
+                                Label("This game is now read only.", systemImage: "lock")
+                            }
+                        }
+                    }
+                    if scoring.draftNeedsReview { reviewSection(draft) }
                     Section {
-                        Text("Round \(draft.round) · Hand \(draft.hand)").font(.headline)
-                        Text(LevelDefinition.definition(for: draft.hand).goal)
-                    }
-                    GroupGameConnectionStatus(scoring: scoring, checkingConnection: false)
-                    if scoring.online && !scoring.hasLiveSnapshot && !scoring.isBusy {
-                        Button("Refresh Scores") { Task { await scoring.refresh() } }
-                    }
-                    if scoring.draftNeedsReview {
-                        reviewSection(draft)
-                    }
-                    if scoring.detail?.canScore == false {
-                        Text("This game is now read only.").foregroundStyle(.secondary)
-                    }
-                    Section("Your Scores") {
                         ForEach(draft.participants, id: \.playerID) { player in
                             PlayerScoreField(name: player.displayName, score: Binding(
                                 get: { scoring.draft?.values[player.playerID] ?? "" },
                                 set: { scoring.updateScore(for: player.playerID, value: $0) }
                             ))
                         }
+                        .disabled(scoring.isSubmitting || scoring.detail?.canScore != true)
+                    } header: {
+                        Text("Scores")
+                    } footer: {
+                        if !showNotice && draft.isCorrection { status }
                     }
-                    .disabled(scoring.isSubmitting || scoring.detail?.canScore != true)
-                }
-                .scrollContentBackground(.hidden)
-                .background(Color.softPurpleBackground)
-                .navigationTitle(draft.isCorrection ? "Edit Scores" : "Enter Scores")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") {
-                            if draft.values == draft.originalValues {
-                                scoring.closeDraft()
-                            } else {
-                                confirmingDiscard = true
-                            }
+                    if !draft.isCorrection, let game = scoring.detail?.game {
+                        Section {
+                            GroupGameplayScoresheet(game: game)
+                        } footer: {
+                            if !showNotice { status }
                         }
-                        .disabled(scoring.isSubmitting)
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Save") { Task { await scoring.saveDraft() } }.disabled(!scoring.canSaveDraft)
                     }
                 }
                 .confirmationDialog("Discard your score entries?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
@@ -451,6 +603,14 @@ private struct GroupGameScoreEntryView: View {
                 }
                 .interactiveDismissDisabled(draft.values != draft.originalValues)
             }
+        }
+    }
+
+    private func cancel(_ draft: GroupGameScoring.Draft) {
+        if draft.values == draft.originalValues {
+            scoring.closeDraft()
+        } else {
+            confirmingDiscard = true
         }
     }
 

@@ -5,6 +5,8 @@ import SwiftData
 @main
 struct GroupGameChecks {
     static func main() async throws {
+        try personalScoresheet()
+        try scoresheetRoundSelection()
         try await identityAndLifecycle()
         try await scoringSession()
         try await scoringProgression()
@@ -24,6 +26,63 @@ struct GroupGameChecks {
         try await retryVerificationPreflight()
         try await historyAndSelection()
         print("Group game checks passed (simulated CloudKit transport).")
+    }
+
+    private static func personalScoresheet() throws {
+        let schema = Schema([Game.self, GameRound.self, PlayerProfile.self, RoundParticipant.self,
+                             LevelResult.self, ScoreEntry.self])
+        let container = try ModelContainer(for: schema, configurations: .init(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        let context = container.mainContext
+        let longName = "Alexandria With a Long Historical Player Name"
+        let players = ["Wendy", longName, "Wendy"].map { PlayerProfile(name: $0) }
+        let game = Game(title: "Disposable Personal Scoresheet", players: players)
+        context.insert(game)
+        let first = GameRules.createRound(in: game)
+        let ids = first.orderedParticipants.map(\.id)
+
+        func save(_ scores: [Int], hand: Int) throws {
+            try GameRules.save(scores: Dictionary(uniqueKeysWithValues: zip(ids, scores)),
+                               for: hand, in: first, context: context)
+        }
+
+        try save([5, 9, 15], hand: 2)
+        try save([0, 2, 0], hand: 1)
+        players[1].name = "Renamed after Round 1"
+        let second = GameRules.createRound(in: game)
+        let secondIDs = second.orderedParticipants.map(\.id)
+        let empty = GameplayScorecard(personal: second)
+        try check(empty.columns.map(\.total) == ["0", "0", "0"] && !empty.columns.contains(where: \.isLeader),
+                  "An empty round shows zero totals without marking anyone as ahead")
+        try GameRules.save(scores: Dictionary(uniqueKeysWithValues: zip(secondIDs, [3, 4, 5])),
+                           for: 1, in: second, context: context)
+
+        let initial = GameplayScorecard(personal: first)
+        try check(initial.columns.map(\.id) == ids && initial.columns.map(\.name) == ["Wendy", longName, "Wendy"],
+                  "Personal scores use historical name snapshots and keep duplicate names in distinct columns")
+        try check(initial.hands.map(\.number) == LevelDefinition.all.map(\.number) &&
+                  initial.hands[0].scores[ids[0]] == 0 && initial.hands[0].scores[ids[2]] == 0 &&
+                  initial.hands[2].scores[ids[0]] == nil && initial.columns.map(\.total) == ["5", "11", "15"],
+                  "The sheet orders hands numerically and distinguishes saved zeroes from unplayed hands")
+
+        try save([5, 9, 5], hand: 2)
+        let corrected = GameplayScorecard(personal: first)
+        try check(corrected.hands[1].scores[ids[2]] == 5 && corrected.columns.filter(\.isLeader).map(\.id) == [ids[0], ids[2]] &&
+                  corrected.columns.map(\.total) == ["5", "11", "5"] &&
+                  GameplayScorecard(personal: second).columns.map(\.total) == ["3", "4", "5"] &&
+                  GameplayStanding.personalOverall(game).map(\.total) == ["8", "10", "15"],
+                  "A saved correction updates only the selected round and existing overall totals, including tied leaders")
+    }
+
+    private static func scoresheetRoundSelection() throws {
+        var selection = ScoresheetRoundSelection()
+        try check(selection.displayedRound(current: 2, available: [1, 2]) == 2, "The scoresheet defaults to the active round")
+        selection.select(1, current: 2)
+        try check(selection.displayedRound(current: 3, available: [1, 2, 3]) == 1 &&
+                  selection.displayedRound(current: 3, available: [2, 3]) == 3,
+                  "Viewing a previous round survives progression and falls back if the round is unavailable")
+        selection.select(3, current: 3)
+        try check(selection.displayedRound(current: 25, available: Array(1...25)) == 25,
+                  "Selecting the active round follows future progression without a fixed round limit")
     }
 
     private static func identityAndLifecycle() async throws {
@@ -90,6 +149,13 @@ struct GroupGameChecks {
         try check(reviewed.rounds.first?.hands.first == corrected && reviewed.rounds.last?.hands.isEmpty == true &&
                   reviewed.standings().map(\.total) == [25, 25] && reviewed.standings().map(\.rank) == [1, 1],
                   "A prior round can be corrected and tied players retain a shared first place")
+        let readOnly = try await reader.loadWithAccess(create.gameID)
+        let readOnlyDetail = GroupGameScoring.Detail(game: readOnly.0, access: readOnly.1, scorekeeperName: "Member")
+        let priorRound = readOnlyDetail.game.rounds[0]
+        let card = GameplayScorecard(group: priorRound, in: readOnlyDetail.game)
+        try check(!readOnlyDetail.canScore && card.columns.map(\.id) == fixture.playerIDs &&
+                  card.columns.filter(\.isLeader).count == 2 && card.columns.map(\.total) == ["25", "25"],
+                  "Read-only access sees corrected scores in saved column order with both leaders")
     }
 
     private static func scoringSession() async throws {
@@ -454,6 +520,12 @@ struct GroupGameChecks {
             try check(scoring.draft?.scores?.values.sorted() == [3, 3] && scoring.changeIssue != nil &&
                       scoring.detail?.game.rounds[0].hands.isEmpty == true && (try local.load()?.operations.isEmpty) == true,
                       "A failed disk save keeps the entered values and leaves the scorecard and journal unchanged")
+            if let game = scoring.detail?.game, let round = game.rounds.first {
+                let card = GameplayScorecard(group: round, in: game)
+                try check(card.hands[0].scores.isEmpty, "Unsaved draft values never appear in the scoresheet")
+            } else {
+                throw Failure("No authorized offline scoresheet after failed save")
+            }
             failSave = false
 
             await scoring.saveDraft()
@@ -479,6 +551,15 @@ struct GroupGameChecks {
             await scoring.saveDraft()
             try check(uploads.isEmpty && scoring.detail?.game.rounds.map(\.hands.count) == [7, 1],
                       "Refreshing the same CloudKit version preserves pending scores and a new online save joins the queue")
+            guard let projected = scoring.detail?.game else { throw Failure("No authorized projected scoresheet") }
+            let priorCard = GameplayScorecard(group: projected.rounds[0], in: projected)
+            let currentCard = GameplayScorecard(group: projected.rounds[1], in: projected)
+            try check(priorCard.hands[0].scores.values.sorted() == [6, 6] &&
+                      priorCard.columns.map(\.total) == ["24", "24"] &&
+                      currentCard.hands[0].scores.values.sorted() == [4, 4] &&
+                      currentCard.hands[1].scores.isEmpty && currentCard.columns.map(\.total) == ["4", "4"] &&
+                      GameplayStanding.group(projected).map(\.total) == ["28", "28"],
+                      "The scoresheet uses authorized offline saves and corrections, with separate round and overall totals")
 
             scoring.online = false
             guard let completion = scoring.editVersion else { throw Failure("No completion edit version") }

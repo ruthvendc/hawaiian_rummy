@@ -4,7 +4,6 @@ import SwiftData
 struct GameDetailView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.personalDeletionTargets) private var deletionTargets
-    @EnvironmentObject private var gameNight: GameNightCoordinator
     @State private var scoreLevel = 1
     @State private var showingScoreEntry = false
     @State private var showEndConfirmation = false
@@ -28,13 +27,7 @@ struct GameDetailView: View {
     private var gameContent: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                Toggle(isOn: $gameNight.isEnabled) {
-                    Label("Keep Screen On", systemImage: "display")
-                        .font(.headline)
-                }
-                .accessibilityHint("Prevents your phone from locking while this app is open.")
-                .padding()
-                .background(Color.grammyLavender.opacity(0.45), in: RoundedRectangle(cornerRadius: 14))
+                KeepScreenOnToggle()
                 if game.isComplete {
                     GameFinalView(game: game)
                 } else if let round = currentRound {
@@ -44,6 +37,7 @@ struct GameDetailView: View {
             .padding()
         }
         .background(Color.softPurpleBackground)
+        .keepsScreenOnDuringGameplay()
         .toolbarBackground(Color.softPurpleBackground, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .navigationTitle(game.title)
@@ -75,7 +69,7 @@ struct GameDetailView: View {
                 game.completedAt = .now
                 saveChanges()
             }
-        } message: { Text("Saved scores, including any levels entered in the current round, will count in the final standings.") }
+        } message: { Text("Saved scores, including any hands entered in the current round, will count in the final standings.") }
         .alert("Couldn't save game", isPresented: $showingSaveError) {
             Button("OK", role: .cancel) { }
         } message: {
@@ -90,42 +84,35 @@ struct GameDetailView: View {
             let nextLevel = (round.levels?.count ?? 0) + 1
             let definition = LevelDefinition.definition(for: nextLevel)
             LevelMissionCard(roundNumber: round.number, handNumber: nextLevel, definition: definition)
-            if nextLevel == 7 {
+            if nextLevel == LevelDefinition.all.last?.number {
                 Text("“This separates the wheat from the chaff”")
                     .font(.headline.italic()).padding()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.warmGold.opacity(0.2), in: RoundedRectangle(cornerRadius: 14))
             }
-            Button { scoreLevel = nextLevel; showingScoreEntry = true } label: { Label("Enter Scores", systemImage: "square.and.pencil").frame(maxWidth: .infinity) }
-                .buttonStyle(.borderedProminent).controlSize(.large)
-            standingsCard(round)
+            EnterGameplayScoresButton {
+                scoreLevel = nextLevel
+                showingScoreEntry = true
+            }
+            GameplayStandingsCard.currentRound(GameplayStanding.personalRound(round))
+            PersonalGameplayScoresheet(round: round, currentHand: nextLevel)
             if let previous = round.levels?.map(\.levelNumber).max() {
-                Button("Edit Previous Level") { scoreLevel = previous; showingScoreEntry = true }
-                    .frame(maxWidth: .infinity).buttonStyle(.bordered)
+                Button("Edit Previous Hand") {
+                    scoreLevel = previous
+                    showingScoreEntry = true
+                }
+                .frame(maxWidth: .infinity)
+                .buttonStyle(.bordered)
+            }
+            if game.sortedRounds.count > 1 {
+                GameplayStandingsCard(title: "Overall Standings", detail: "Lowest total across all rounds wins.",
+                                      standings: GameplayStanding.personalOverall(game))
             }
             Button("End Game", role: .destructive) { showEndConfirmation = true }
                 .frame(maxWidth: .infinity)
                 .buttonStyle(.bordered)
                 .padding(.top, 20)
         }
-    }
-
-    private func standingsCard(_ round: GameRound) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("This Round").font(.headline)
-            Text("Round scores start at zero. Lower is better.")
-                .font(.caption).foregroundStyle(.secondary)
-            ForEach(GameRules.standings(for: round)) { standing in
-                HStack {
-                    Text("\(standing.rank). \(standing.participant.displayName)")
-                    Spacer()
-                    if standing.isLeader { LeaderBadge() }
-                    Text("\(standing.total)").font(.title3.monospacedDigit().bold())
-                }
-                .accessibilityElement(children: .combine)
-            }
-        }
-        .padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
 
     private func saveChanges() {
@@ -142,9 +129,10 @@ struct LevelMissionCard: View {
     let roundNumber: Int
     let handNumber: Int
     let definition: LevelDefinition
+    var compact = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: compact ? 6 : 14) {
             HStack {
                 Text("ROUND \(roundNumber) · HAND \(handNumber)")
                     .font(.caption.weight(.bold))
@@ -153,23 +141,26 @@ struct LevelMissionCard: View {
                 Spacer()
                 Image(systemName: "suit.spade.fill")
                     .foregroundStyle(Color.grammyPurple.opacity(0.7))
+                    .accessibilityHidden(true)
             }
-            Divider().overlay(Color.grammyPurple.opacity(0.25))
-            Text("Objective")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
+            if !compact {
+                Divider().overlay(Color.grammyPurple.opacity(0.25))
+                Text("Objective")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary.opacity(0.72))
+            }
             Text(definition.goal)
-                .font(.title.bold())
+                .font(compact ? .headline : .title.bold())
                 .foregroundStyle(.primary)
             Label("\(definition.cards) Cards", systemImage: "rectangle.on.rectangle")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Color.grammyPurple)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(Color.grammyLavender.opacity(0.65), in: Capsule())
+                .padding(.horizontal, compact ? 0 : 12)
+                .padding(.vertical, compact ? 0 : 7)
+                .background(Color.grammyLavender.opacity(compact ? 0 : 0.65), in: Capsule())
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(18)
+        .padding(compact ? 12 : 18)
         .background(Color.grammySurface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
@@ -204,10 +195,13 @@ private struct RoundCompletionView: View {
             }
             .buttonStyle(.borderedProminent).controlSize(.large)
             .disabled(round.orderedParticipants.isEmpty)
+            GameplayStandingsCard.currentRound(GameplayStanding.personalRound(round))
+            PersonalGameplayScoresheet(round: round, currentHand: nil)
+            GameplayStandingsCard(title: "Overall Through Round \(round.number)",
+                                  detail: "Lowest total across all rounds wins.",
+                                  standings: GameplayStanding.personalOverall(game))
             Button("End Game", role: .destructive, action: endGame)
                 .frame(maxWidth: .infinity).buttonStyle(.bordered)
-            RoundResultsView(round: round)
-            OverallStandingsView(game: game, title: "Overall Through Round \(round.number)")
         }
         .alert("Couldn't start another round", isPresented: $showingSaveError) {
             Button("OK", role: .cancel) { }

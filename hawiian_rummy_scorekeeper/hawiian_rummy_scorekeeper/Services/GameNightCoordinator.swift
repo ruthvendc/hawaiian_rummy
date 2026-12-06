@@ -10,6 +10,7 @@ final class GameNightCoordinator: ObservableObject {
         }
     }
     private var isSceneActive = true
+    private var visibleGameplayScreens: Set<UUID> = []
 
     init() {
         isEnabled = UserDefaults.standard.bool(forKey: "keepScreenOn")
@@ -21,5 +22,16 @@ final class GameNightCoordinator: ObservableObject {
         apply()
     }
 
-    private func apply() { UIApplication.shared.isIdleTimerDisabled = isEnabled && isSceneActive }
+    func setGameplayVisible(_ visible: Bool, id: UUID) {
+        if visible {
+            visibleGameplayScreens.insert(id)
+        } else {
+            visibleGameplayScreens.remove(id)
+        }
+        apply()
+    }
+
+    private func apply() {
+        UIApplication.shared.isIdleTimerDisabled = isEnabled && isSceneActive && !visibleGameplayScreens.isEmpty
+    }
 }

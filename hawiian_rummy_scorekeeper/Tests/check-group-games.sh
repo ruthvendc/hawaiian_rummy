@@ -9,6 +9,7 @@ trap 'rm -rf "$output_dir"' EXIT
 xcrun --sdk macosx swiftc -D DEBUG -default-isolation MainActor \
     -target "$(uname -m)-apple-macosx26.0" -module-cache-path "$output_dir/modules" \
     "$source_dir/Models/GameModels.swift" \
+    "$source_dir/Models/GameplayScorecard.swift" \
     "$source_dir/Models/GroupModels.swift" \
     "$source_dir/Models/GroupGame.swift" \
     "$source_dir/Models/PlayerName.swift" \

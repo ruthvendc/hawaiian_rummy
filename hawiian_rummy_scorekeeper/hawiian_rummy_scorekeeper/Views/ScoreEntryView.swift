@@ -9,7 +9,6 @@ struct ScoreEntryView: View {
     @State private var values: [UUID: String] = [:]
     @State private var showingSaveError = false
 
-    private var definition: LevelDefinition { LevelDefinition.definition(for: levelNumber) }
     private var isEditingExistingLevel: Bool { (round.levels ?? []).contains { $0.levelNumber == levelNumber } }
     private var parsedScores: [UUID: Int]? {
         GameRules.parsedScores(for: round.orderedParticipants.map(\.id), values: values)
@@ -17,24 +16,17 @@ struct ScoreEntryView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Text("Level \(levelNumber): \(definition.goal)").font(.headline)
-                }
+            GameplayScoreForm(round: round.number, hand: levelNumber, isCorrection: isEditingExistingLevel,
+                              canSave: parsedScores != nil, cancel: { dismiss() }, save: saveScores) {
                 Section("Scores") {
                     ForEach(round.orderedParticipants) { participant in
                         PlayerScoreField(name: participant.displayName, score: scoreBinding(for: participant))
                     }
                 }
-            }
-            .scrollContentBackground(.hidden)
-            .background(Color.softPurpleBackground)
-            .navigationTitle(isEditingExistingLevel ? "Edit Scores" : "Enter Scores")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { saveScores() }
-                        .disabled(parsedScores == nil)
+                if !isEditingExistingLevel {
+                    Section {
+                        PersonalGameplayScoresheet(round: round, currentHand: levelNumber)
+                    }
                 }
             }
             .onAppear(perform: populateExistingScores)
@@ -71,17 +63,68 @@ struct ScoreEntryView: View {
     }
 }
 
+struct GameplayScoreForm<Content: View>: View {
+    let round: Int
+    let hand: Int
+    let isCorrection: Bool
+    let canSave: Bool
+    var canCancel = true
+    let cancel: () -> Void
+    let save: () -> Void
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        Form {
+            Section {
+                LevelMissionCard(roundNumber: round, handNumber: hand,
+                                 definition: LevelDefinition.definition(for: hand), compact: true)
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+            }
+            content
+        }
+        .scrollContentBackground(.hidden)
+        .background(Color.softPurpleBackground)
+        .navigationTitle(isCorrection ? "Edit Scores" : "Enter Scores")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: cancel).disabled(!canCancel) }
+            ToolbarItem(placement: .confirmationAction) { Button("Save", action: save).disabled(!canSave) }
+        }
+    }
+}
+
 struct PlayerScoreField: View {
     let name: String
     @Binding var score: String
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        HStack {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout())
+        layout {
             Text(name)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
             TextField("Score", text: $score)
                 .keyboardType(.numberPad)
-                .multilineTextAlignment(.trailing)
+                .font(.body.monospacedDigit())
+                .frame(minWidth: 70, idealWidth: 84)
+                .multilineTextAlignment(typeSize.isAccessibilitySize ? .leading : .trailing)
                 .accessibilityLabel("Score for \(name)")
+        }
+    }
+}
+
+struct PersonalGameplayScoresheet: View {
+    let round: GameRound
+    let currentHand: Int?
+
+    var body: some View {
+        let rounds = round.game?.sortedRounds ?? [round]
+        GameplayScoresheet(currentRound: round.number, currentHand: currentHand, roundNumbers: rounds.map(\.number)) { number in
+            rounds.first { $0.number == number }.map { GameplayScorecard(personal: $0) }
         }
     }
 }
