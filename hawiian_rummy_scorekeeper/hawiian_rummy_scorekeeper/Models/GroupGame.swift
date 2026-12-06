@@ -1,4 +1,3 @@
-#if DEBUG
 import Foundation
 
 struct GroupGameParticipant: Codable, Equatable {
@@ -214,4 +213,3 @@ struct GroupGameReceipt: Equatable {
         lhs.operationID == rhs.operationID && lhs.gameID == rhs.gameID && lhs.revision == rhs.revision
     }
 }
-#endif

@@ -1,4 +1,3 @@
-#if DEBUG
 import CloudKit
 import Foundation
 import Network
@@ -138,7 +137,17 @@ final class GroupsModel {
     }
 
     @ObservationIgnored private lazy var repository = GroupRepository(containerIdentifier: containerIdentifier)
-    @ObservationIgnored private lazy var cache = try? GroupCache(url: cacheURL)
+    @ObservationIgnored private lazy var cache: GroupCache? = {
+        do {
+            if let cacheURL {
+                let directory = cacheURL.deletingLastPathComponent()
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            return try GroupCache(url: cacheURL)
+        } catch {
+            return nil
+        }
+    }()
     @ObservationIgnored private var scoringJournal: GroupGameJournal?
     @ObservationIgnored private let refreshDiagnostics: GroupRefreshDiagnostics?
     @ObservationIgnored private let refreshOperations: RefreshOperations?
@@ -146,6 +155,7 @@ final class GroupsModel {
     private var gameSyncForeground = false
     private var gameReviewForegroundGeneration = UUID()
     private let containerIdentifier: String
+    private let environment: GroupCloudEnvironment
     private let cacheURL: URL?
     private let journalURL: URL?
     private let persistCache: @MainActor (GroupCache, GroupCacheSnapshot, String) throws -> Void
@@ -180,7 +190,6 @@ final class GroupsModel {
     private(set) var refreshIssue: String?
     private(set) var cacheIssue: String?
     private(set) var nativeInvitation: CKShare.Metadata?
-    private(set) var invitationRoute = 0
     private(set) var invitationIssue: String?
     private var invitationStates: [String: PendingInvitationState] = [:]
     private var retryInvitationAfter: [String: Date] = [:]
@@ -211,18 +220,21 @@ final class GroupsModel {
 
     init(
         containerIdentifier: String, cacheURL: URL? = nil, journalURL: URL? = nil,
+        environment: GroupCloudEnvironment = .development, storageDirectory: URL = .applicationSupportDirectory,
         journal: GroupGameJournal? = nil, refreshDiagnostics: GroupRefreshDiagnostics? = nil,
         refreshOperations: RefreshOperations? = nil, denialStore: GroupMembershipDenialStore? = nil,
         persistCache: @escaping @MainActor (GroupCache, GroupCacheSnapshot, String) throws -> Void = { try $0.save($1, account: $2) }
     ) {
         self.containerIdentifier = containerIdentifier
-        self.cacheURL = cacheURL
-        self.journalURL = journalURL
+        self.environment = environment
+        let storage = environment.storage(container: containerIdentifier, in: storageDirectory)
+        self.cacheURL = cacheURL ?? storage.cache
+        self.journalURL = journalURL ?? storage.journal
         scoringJournal = journal
         self.refreshDiagnostics = refreshDiagnostics
         self.refreshOperations = refreshOperations
         self.persistCache = persistCache
-        let directory = cacheURL?.appendingPathExtension("authorization")
+        let directory = storage.denials ?? cacheURL?.appendingPathExtension("authorization")
             ?? URL.applicationSupportDirectory.appending(path: "GroupAuthorization/v1", directoryHint: .isDirectory)
         self.denialStore = denialStore ?? GroupMembershipDenialStore(directory: directory)
     }
@@ -311,7 +323,6 @@ final class GroupsModel {
         nativeInvitation = metadata
         nativeRefreshQueued = true
         invitationIssue = nil
-        invitationRoute += 1
         diagnoseRefresh(wasQueued ? .coalesced : .queued, trigger: .invitationDelivery,
                         cause: wasQueued ? .queueOccupied : nil)
         return true
@@ -364,7 +375,11 @@ final class GroupsModel {
             let invitationsOnly = pendingOnly && !discoveryRefreshQueued
             nativeRefreshQueued = false
             discoveryRefreshQueued = false
+            #if DEBUG
             let diagnostic = invitationsOnly ? nil : GroupAccountLaunchDiagnostic.shared.begin()
+            #else
+            let diagnostic: GroupAccountLaunchDiagnostic? = nil
+            #endif
             let trace = GroupAccountLaunchDiagnostic.activeTrace?.startRefresh(pendingOnly: invitationsOnly, groups: groups)
             let attempt = refreshDiagnostics?.attempt(source, work: invitationsOnly ? .invitations : .fullDiscovery)
             let scan = attempt.map { _ in GroupRefreshDiagnostics.DiscoveryScan() }
@@ -391,6 +406,7 @@ final class GroupsModel {
         cause: GroupRefreshDiagnostics.Cause? = nil, counts: GroupRefreshDiagnostics.Counts? = nil, error: Error? = nil,
         scan: GroupRefreshDiagnostics.DiscoveryScan? = nil
     ) {
+        #if DEBUG
         let failure: GroupRefreshDiagnostics.Failure?
         if let error {
             failure = switch error {
@@ -413,6 +429,7 @@ final class GroupsModel {
             attempt: attempt, trigger: trigger, stage: stage, cause: cause, counts: counts,
             cloudErrorCode: (error as? CKError)?.code.rawValue, failure: failure, scan: scan
         )
+        #endif
     }
 
     func refresh(
@@ -1419,23 +1436,27 @@ final class GroupsModel {
         return listing
     }
 
+    #if DEBUG
     func diagnosticDiskCacheSummary() -> String {
         guard let scoringAccount else { return "Scoring identity unresolved" }
         guard let cache else { return "Cache unavailable" }
         guard let persisted = try? cache.load(account: scoringAccount) else { return "Cache read failed" }
         return GroupAccountLaunchDiagnostic.groupSummary(persisted.groups)
     }
+    #endif
 
     private func openScoringJournal() throws -> GroupGameJournal {
         if let scoringJournal { return scoringJournal }
+        if let journalURL {
+            try FileManager.default.createDirectory(at: journalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
         let opened = try GroupGameJournal(url: journalURL)
         scoringJournal = opened
         return opened
     }
 
     private func journalNamespace(_ account: String) -> GroupGameJournal.Namespace {
-        // Groups currently ships in Debug with the Development CloudKit entitlement.
-        .init(account: account, container: containerIdentifier, environment: "Development")
+        .init(account: account, container: containerIdentifier, environment: environment.rawValue)
     }
 
     func withSharedGroup<Result>(
@@ -1590,22 +1611,24 @@ final class GroupsModel {
         var resolved: [String: UUID] = [:]
         var nativeKey: String?
         if let metadata = nativeInvitation {
-            let url = metadata.share.url.flatMap { Self.invitationURL(from: $0.absoluteString) }
-            if let url {
+            do {
+                guard let url = metadata.share.url.flatMap({ Self.invitationURL(from: $0.absoluteString) }) else {
+                    throw GroupRepositoryError.invalidLink
+                }
+                let current = try await repository.resolveNativeInvitation(metadata)
+                guard generation == started, !Task.isCancelled, nativeInvitation === metadata else { return [:] }
                 nativeKey = Self.invitationKey(url)
                 rememberLink(url)
                 saveCache()
-            }
-            do {
-                let id = try await repository.accept(metadata, account: account)
+                let id = try await repository.accept(current, account: account)
                 guard generation == started else { return [:] }
-                // The empty key only triggers discovery when native metadata had no URL.
-                resolved[nativeKey ?? ""] = id
-                if let nativeKey { invitationStates[nativeKey] = .joining }
+                let key = Self.invitationKey(url)
+                resolved[key] = id
+                invitationStates[key] = .joining
                 if nativeInvitation === metadata { nativeInvitation = nil }
                 invitationIssue = nil
             } catch {
-                guard generation == started else { return [:] }
+                guard generation == started, !Task.isCancelled, nativeInvitation === metadata else { return [:] }
                 if Self.isAccountLoss(error) { throw error }
                 if let nativeKey {
                     noteInvitationFailure(error, for: nativeKey)
@@ -1909,4 +1932,3 @@ final class GroupsModel {
         }
     }
 }
-#endif

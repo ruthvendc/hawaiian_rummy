@@ -1,4 +1,3 @@
-#if DEBUG
 import CloudKit
 import Foundation
 
@@ -55,4 +54,3 @@ struct GroupRosterCloudStore: GroupRosterStore {
         }
     }
 }
-#endif

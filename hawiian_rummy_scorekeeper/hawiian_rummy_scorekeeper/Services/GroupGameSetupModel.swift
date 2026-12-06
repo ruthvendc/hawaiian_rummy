@@ -1,4 +1,3 @@
-#if DEBUG
 import Observation
 import Foundation
 
@@ -267,4 +266,3 @@ final class GroupGameSetup {
         }
     }
 }
-#endif

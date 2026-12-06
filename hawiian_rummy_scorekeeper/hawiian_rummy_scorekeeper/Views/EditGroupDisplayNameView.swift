@@ -1,4 +1,3 @@
-#if DEBUG
 import SwiftUI
 
 struct GroupMemberLabel: View {
@@ -149,4 +148,3 @@ struct EditGroupDisplayNameView: View {
         }
     }
 }
-#endif

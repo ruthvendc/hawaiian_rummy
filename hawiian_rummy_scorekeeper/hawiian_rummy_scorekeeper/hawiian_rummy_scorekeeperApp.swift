@@ -15,8 +15,8 @@ import CoreData
 struct hawiian_rummy_scorekeeperApp: App {
     static let cloudKitContainerID = "iCloud.com.davidruthven.hawiian-rummy-scorekeeper"
     private let modelContainer: ModelContainer?
+    @UIApplicationDelegateAdaptor(GroupInvitationAppDelegate.self) private var invitationDelegate
     #if DEBUG
-    @UIApplicationDelegateAdaptor(CloudKitProbeAppDelegate.self) private var probeDelegate
     @State private var probe = CloudKitProbe.shared
     #endif
 

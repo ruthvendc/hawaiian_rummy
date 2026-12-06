@@ -246,32 +246,4 @@ private struct ProbeError: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
 }
-
-final class CloudKitProbeAppDelegate: UIResponder, UIApplicationDelegate {
-    func application(
-        _ application: UIApplication,
-        configurationForConnecting session: UISceneSession,
-        options: UIScene.ConnectionOptions
-    ) -> UISceneConfiguration {
-        let configuration = UISceneConfiguration(name: nil, sessionRole: session.role)
-        configuration.delegateClass = CloudKitProbeSceneDelegate.self
-        return configuration
-    }
-}
-
-final class CloudKitProbeSceneDelegate: UIResponder, UIWindowSceneDelegate {
-    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
-        if let metadata = options.cloudKitShareMetadata { receive(metadata) }
-    }
-
-    func windowScene(_ windowScene: UIWindowScene, userDidAcceptCloudKitShareWith metadata: CKShare.Metadata) {
-        receive(metadata)
-    }
-
-    private func receive(_ metadata: CKShare.Metadata) {
-        if !GroupsModel.shared.receive(metadata) {
-            CloudKitProbe.shared.receive(metadata)
-        }
-    }
-}
 #endif

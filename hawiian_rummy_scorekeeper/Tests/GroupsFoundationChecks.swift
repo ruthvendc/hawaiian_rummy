@@ -20,6 +20,7 @@ struct GroupsFoundationChecks {
         try check(GroupsModel.invitationURL(from: "https://icloud.com.evil.test/share/test") == nil, "Reject lookalike host")
         try check(GroupsModel.invitationURL(from: "https://user@www.icloud.com/share/test") == nil, "Reject URL credentials")
         try check(GroupsModel.invitationURL(from: "https://www.icloud.com/") == nil, "Reject unrelated iCloud links")
+        try await productionConfigurationChecks(in: directory, group: owned, link: link)
 
         await model.refresh(accountID: { "A" }, discover: { GroupDiscoveryResult(groups: [owned, joined]) })
         try check(model.groups == [owned, joined] && owned.id != joined.id, "Discover both same-named groups on an empty cache")
@@ -241,6 +242,87 @@ struct GroupsFoundationChecks {
         try await groupManagementChecks(directory: directory)
         try await membershipDenialChecks(directory: directory)
         print("Groups Foundation checks passed.")
+    }
+
+    private static func productionConfigurationChecks(in directory: URL, group: GroupSummary, link: URL) async throws {
+        let container = "verification"
+        let development = GroupCloudEnvironment.development.storage(container: container, in: directory)
+        let production = GroupCloudEnvironment.production.storage(container: container, in: directory)
+        let productionCache = try require(production.cache, "Production cache path")
+        let productionJournal = try require(production.journal, "Production journal path")
+        try check(development.cache == nil && development.journal == nil && development.denials == nil &&
+                  production.denials != nil && productionCache != productionJournal &&
+                  productionCache != GroupCloudEnvironment.production.storage(container: "other", in: directory).cache,
+                  "Keep legacy Development paths and isolate Production stores by container")
+
+        let suite = "rummy-environment-\(UUID().uuidString)"
+        let preferences = try require(UserDefaults(suiteName: suite), "Isolated verification preferences")
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let executable = directory.appending(path: "simulated-signed-executable")
+        try Data("signed-production".utf8).write(to: executable)
+        let fingerprint = try require(GroupCloudEnvironment.executableFingerprint(at: executable), "Executable fingerprint")
+        try Data("re-signed-binary".utf8).write(to: executable)
+        let newFingerprint = try require(GroupCloudEnvironment.executableFingerprint(at: executable), "Re-signed executable fingerprint")
+        try check(fingerprint != newFingerprint, "Re-signing cannot reuse a verified executable fingerprint")
+        var lookups = 0
+        func effectiveEnvironment() async throws -> GroupCloudEnvironment? {
+            lookups += 1
+            return .production
+        }
+        let verified = try await GroupCloudEnvironment.production.verifies(
+            container: container, fingerprint: fingerprint, preferences: preferences, readEnvironment: effectiveEnvironment)
+        let offline = try await GroupCloudEnvironment.production.verifies(
+            container: container, fingerprint: fingerprint, preferences: preferences,
+            readEnvironment: { throw Failure(message: "A verified executable should work offline") })
+        let mismatch = try await GroupCloudEnvironment.development.verifies(
+            container: container, fingerprint: fingerprint, preferences: preferences, readEnvironment: effectiveEnvironment)
+        let reSigned = try await GroupCloudEnvironment.production.verifies(
+            container: container, fingerprint: newFingerprint, preferences: preferences, readEnvironment: { .development })
+        let missing = try await GroupCloudEnvironment.production.verifies(
+            container: container, fingerprint: nil, preferences: preferences, readEnvironment: effectiveEnvironment)
+        let unknown = try await GroupCloudEnvironment.production.verifies(
+            container: container, fingerprint: "other-build", preferences: preferences, readEnvironment: { nil })
+        try check(verified && offline && !mismatch && !reSigned && !missing && !unknown && lookups == 2,
+                  "Groups requires effective environment verification for each signed executable and keeps a verified build available offline")
+
+        let legacyCacheURL = directory.appending(path: "legacy-environment.store")
+        let legacyCache = try GroupCache(url: legacyCacheURL)
+        let legacySnapshot = GroupCacheSnapshot(groups: [group], pendingLinks: [link])
+        try legacyCache.save(legacySnapshot, account: "A")
+        let productionModel = GroupsModel(containerIdentifier: container, environment: .production, storageDirectory: directory)
+        productionModel.updateDiscoveryPath(available: true)
+        await productionModel.refresh(accountID: { "A" }, discover: { throw CKError(.networkUnavailable) })
+        let route = GroupGameRoute(group: group, gameID: UUID())
+        let productionScope = try require(productionModel.gameReviewScope(for: route), "Production review scope")
+        let legacyNamespace = GroupGameJournal.Namespace(account: "A", container: container, environment: "Development")
+        let legacyScope = GroupGameJournal.Scope(namespace: legacyNamespace, route: route)
+        let legacyJournal = GroupGameJournal.Game(
+            store: try GroupGameJournal(url: directory.appending(path: "legacy-environment-journal.store")), scope: legacyScope)
+        let access = GroupRosterAccess(role: .owner, groupID: group.id, account: "A")
+        let version = GroupGameVersion(revision: 1, changeTag: "legacy")
+        let players = [GroupGameParticipant(playerID: UUID(), displayName: "First"),
+                       GroupGameParticipant(playerID: UUID(), displayName: "Second")]
+        let base = GroupGameSnapshot(header: .init(id: route.gameID, groupID: group.id, participants: players,
+            creatorKey: access.creatorKey, scorekeeperKey: access.creatorKey, roundCount: 1, completedAt: nil,
+            cancelledAt: nil, createdAt: nil, updatedAt: nil, version: version),
+            rounds: [.init(id: .init(gameID: route.gameID, number: 1), hands: [])])
+        let confirmed = try require(legacyJournal.recordConfirmed(base, access: access), "Legacy journal entry")
+        let hand = GroupGameHand(number: 1, scores: [players[0].playerID: 0, players[1].playerID: 7])
+        let legacyEntry = try legacyJournal.append(.saveHand(round: 1, hand: hand), editID: confirmed.editID, submitImmediately: false)
+        let productionGames = try productionModel.savedGames()
+        try check(productionModel.groups.isEmpty && productionModel.snapshot.pendingLinks.isEmpty &&
+                  productionScope.namespace.environment == "Production" && productionModel.gameReviewContext(for: legacyScope) == nil &&
+                  productionGames.resumable.isEmpty && productionGames.review.isEmpty,
+                  "Production ignores legacy membership metadata, invitations, and journal scopes for the same account")
+        try check(try legacyCache.load(account: "A") == legacySnapshot && legacyJournal.load() == legacyEntry,
+                  "Production startup leaves the legacy cache and journal untouched")
+
+        let zoneID = CKRecordZone.ID(zoneName: "RummyGroup-\(group.id.uuidString)", ownerName: group.zoneOwner)
+        let validRoot = CKRecord.ID(recordName: "group", zoneID: zoneID)
+        try check(GroupRepository.isGroupInvitation(container: container, from: container, root: validRoot) &&
+                  !GroupRepository.isGroupInvitation(container: container, from: "wrong", root: validRoot) &&
+                  !GroupRepository.isGroupInvitation(container: container, from: container, root: .init(recordName: "probe", zoneID: zoneID)),
+                  "Native delivery accepts only the app’s Groups share root")
     }
 
     private static func onlineModel(cacheURL: URL) -> GroupsModel {

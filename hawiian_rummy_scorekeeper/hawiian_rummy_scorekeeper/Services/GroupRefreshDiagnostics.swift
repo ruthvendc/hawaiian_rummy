@@ -1,11 +1,14 @@
-#if DEBUG
 import CloudKit
+#if DEBUG
 import Foundation
 import Observation
+#endif
 
 /// This export accepts only app-defined categories, booleans, timings and counts.
 @MainActor
+#if DEBUG
 @Observable
+#endif
 final class GroupRefreshDiagnostics {
     enum Trigger: String {
         case foreground, networkPath, groupsScreen, refreshButton, pullToRefresh, invitationPoll, invitationDelivery
@@ -51,10 +54,12 @@ final class GroupRefreshDiagnostics {
         let groups: Int
         let pendingInvitations: Int
 
+        #if DEBUG
         var text: String {
             let network = path.map { $0 ? "available" : "unavailable" } ?? "unobserved"
             return "path=\(network) account=\(accountResolved) scoringAccount=\(scoringAccountResolved) stale=\(isStale) refreshing=\(isRefreshing) working=\(isWorking) groups=\(groups) pendingInvitations=\(pendingInvitations)"
         }
+        #endif
     }
 
     struct Counts {
@@ -81,6 +86,7 @@ final class GroupRefreshDiagnostics {
             case permissionFailures, participantVerificationRequired, transientFailures, otherFailures, cancelled
         }
 
+        #if DEBUG
         private struct Bucket {
             var count = 0
             var codes: [Int: Int] = [:]
@@ -120,8 +126,13 @@ final class GroupRefreshDiagnostics {
                 return "\(database.rawValue){\(fields.joined(separator: " "))}"
             }.joined(separator: " · ")
         }
+        #else
+        func listed(_ count: Int, in database: Database) {}
+        func record(_ reason: Reason, in database: Database, error: Error? = nil, skipped: Bool = false) {}
+        #endif
     }
 
+    #if DEBUG
     struct Attempt {
         let number: Int
         let trigger: Trigger
@@ -220,5 +231,9 @@ final class GroupRefreshDiagnostics {
     private static func milliseconds(_ duration: Duration) -> Int64 {
         duration.components.seconds * 1_000 + duration.components.attoseconds / 1_000_000_000_000_000
     }
+    #else
+    // Keep the refresh call sites shared without a release trace, recorder, or export.
+    struct Attempt {}
+    func attempt(_ trigger: Trigger, work: Work) -> Attempt? { nil }
+    #endif
 }
-#endif

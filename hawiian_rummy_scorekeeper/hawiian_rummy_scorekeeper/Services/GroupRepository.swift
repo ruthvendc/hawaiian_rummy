@@ -1,9 +1,10 @@
-#if DEBUG
 import CloudKit
 import CryptoKit
-import Foundation
+#if DEBUG
 import Observation
 import OSLog
+#endif
+import Foundation
 
 struct GroupDetails {
     let group: GroupSummary
@@ -141,7 +142,9 @@ struct GroupRepository {
     private static let rootName = "group"
     private static let memberNamePrefix = "member-name-"
     private static let accountNamePrefix = memberNamePrefix + "account-"
+    #if DEBUG
     private static let logger = Logger(subsystem: "com.davidruthven.hawiian-rummy-scorekeeper", category: "GroupDisplayNames")
+    #endif
     private let container: CKContainer
 
     init(containerIdentifier: String) {
@@ -389,11 +392,15 @@ struct GroupRepository {
                     }
                 }
             }
+            #if DEBUG
             Self.logger.debug("Read \(records.count, privacy: .public) member name records, resolved \(updated.memberDisplayNames.count, privacy: .public) names; owner view: \(details.group.isOwner, privacy: .public)")
+            #endif
         } catch {
             // Optional names should never prevent reading the share or managing memberships.
             updated.memberNamesUnavailable = true
+            #if DEBUG
             Self.logger.error("Member name fetch failed; error code: \((error as NSError).code, privacy: .public)")
+            #endif
         }
         return updated
     }
@@ -563,8 +570,24 @@ struct GroupRepository {
     }
 
     func acceptsMetadata(_ metadata: CKShare.Metadata) -> Bool {
-        guard metadata.containerIdentifier == container.containerIdentifier,
-              let root = metadata.hierarchicalRootRecordID else { return false }
+        Self.isGroupInvitation(container: container.containerIdentifier, from: metadata.containerIdentifier,
+                               root: metadata.hierarchicalRootRecordID)
+    }
+
+    func resolveNativeInvitation(_ metadata: CKShare.Metadata) async throws -> CKShare.Metadata {
+        guard acceptsMetadata(metadata), let url = metadata.share.url else { throw GroupRepositoryError.invalidLink }
+        // Resolve the link through the verified app container before using system-delivered metadata.
+        let current = try await invitationMetadata(for: url)
+        guard acceptsMetadata(current), current.share.publicPermission == .none,
+              current.share.recordID == metadata.share.recordID,
+              current.hierarchicalRootRecordID == metadata.hierarchicalRootRecordID else {
+            throw GroupRepositoryError.invalidLink
+        }
+        return current
+    }
+
+    static func isGroupInvitation(container: String?, from invitationContainer: String, root: CKRecord.ID?) -> Bool {
+        guard let container, invitationContainer == container, let root else { return false }
         return root.recordName == Self.rootName && Self.groupID(in: root.zoneID) != nil
     }
 
@@ -728,6 +751,7 @@ struct GroupRepository {
     }
 }
 
+#if DEBUG
 @MainActor
 @Observable
 final class GroupAccountLaunchDiagnostic {
@@ -1006,5 +1030,45 @@ final class GroupAccountLaunchDiagnostic {
     private func log(_ message: String) {
         print("[Group account diagnostic] \(message)")
     }
+}
+#else
+// No Release diagnostic instance exists. These signatures keep instrumentation out of the core workflow.
+final class GroupAccountLaunchDiagnostic {
+    private init() {}
+
+    final class RefreshTrace {
+        private init() {}
+        var knowsTarget: Bool { false }
+        func identifyTarget(account: String, groups: [GroupSummary]) {}
+        func isTarget(_ id: UUID) -> Bool { false }
+        func skipped(_ stage: @autoclosure () -> String, groupID: UUID, reason: @autoclosure () -> String) {}
+        func record(_ message: @autoclosure () -> String) {}
+    }
+
+    enum Lookup { case accountStatus, userRecordID }
+    enum CacheResult { case read(groupsPresent: Bool), unavailable, failed, reusedInMemory }
+
+    static let activeTrace: GroupAccountLaunchDiagnostic? = nil
+    static func groupSummary(_ groups: [GroupSummary]) -> String { "" }
+    static func errorCode(_ error: Error) -> String { "" }
+    static func statusName(_ status: CKAccountStatus) -> String { "" }
+
+    static func measure<Value>(
+        _ stage: Lookup, diagnostic: GroupAccountLaunchDiagnostic?, describe: (Value) -> String,
+        lookup: () async throws -> Value
+    ) async rethrows -> Value { try await lookup() }
+
+    var knowsTarget: Bool { false }
+    func isTarget(_ id: UUID) -> Bool { false }
+    func startRefresh(pendingOnly: Bool, groups: [GroupSummary]) -> RefreshTrace? { nil }
+    func forgetTargetContext() {}
+    func compareAccount(_ account: String) {}
+    func skipUserRecordID() {}
+    func takeInitialLookup() -> GroupAccountLaunchDiagnostic? { nil }
+    func reportCache(_ result: CacheResult) {}
+    func recordOnlineBaseline(account: String) {}
+    func finish() {}
+    func record(_ message: @autoclosure () -> String, scoringAccount: String? = nil) {}
+    func recordJournal(_ entry: GroupGameJournal.Entry, outcome: @autoclosure () -> String) {}
 }
 #endif

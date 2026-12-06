@@ -1,4 +1,3 @@
-#if DEBUG
 import CloudKit
 import SwiftUI
 
@@ -273,4 +272,3 @@ struct GroupDetailView: View {
         }
     }
 }
-#endif

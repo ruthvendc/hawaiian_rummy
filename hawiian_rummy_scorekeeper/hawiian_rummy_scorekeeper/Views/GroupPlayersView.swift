@@ -1,4 +1,3 @@
-#if DEBUG
 import Network
 import SwiftData
 import SwiftUI
@@ -432,4 +431,3 @@ private struct GroupPersonalPlayerCopyView: View {
         .disabled(isSaving)
     }
 }
-#endif

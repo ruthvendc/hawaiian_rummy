@@ -1,4 +1,3 @@
-#if DEBUG
 import Foundation
 import SwiftData
 
@@ -94,4 +93,3 @@ struct GroupCache {
         return try context.fetch(descriptor).first
     }
 }
-#endif

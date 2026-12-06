@@ -1,4 +1,3 @@
-#if DEBUG
 import Foundation
 import Observation
 
@@ -635,4 +634,3 @@ final class GroupGameScoring {
         return true
     }
 }
-#endif

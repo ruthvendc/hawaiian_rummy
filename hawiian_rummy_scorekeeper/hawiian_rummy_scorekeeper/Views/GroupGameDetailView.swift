@@ -1,4 +1,3 @@
-#if DEBUG
 import Network
 import SwiftUI
 
@@ -472,4 +471,3 @@ private struct GroupGameScoreEntryView: View {
         }
     }
 }
-#endif

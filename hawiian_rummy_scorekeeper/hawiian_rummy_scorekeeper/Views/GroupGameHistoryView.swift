@@ -1,4 +1,3 @@
-#if DEBUG
 import Network
 import SwiftUI
 
@@ -178,4 +177,3 @@ private struct GroupGameReadScreen<Value, Content: View>: View {
         let session: UUID
     }
 }
-#endif

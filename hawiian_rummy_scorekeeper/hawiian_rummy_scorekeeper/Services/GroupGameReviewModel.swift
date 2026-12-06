@@ -1,4 +1,3 @@
-#if DEBUG
 import Foundation
 import Observation
 
@@ -586,4 +585,3 @@ final class GroupGameReviewModel {
         return (game, try await authorize())
     }
 }
-#endif

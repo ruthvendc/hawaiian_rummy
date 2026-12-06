@@ -1,4 +1,3 @@
-#if DEBUG
 import CloudKit
 import Foundation
 
@@ -58,4 +57,3 @@ struct GroupMembershipDenialStore {
         key.utf8.count == 64 && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 }
-#endif

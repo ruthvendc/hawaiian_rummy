@@ -1,4 +1,3 @@
-#if DEBUG
 import CloudKit
 import Foundation
 
@@ -144,4 +143,3 @@ struct GroupCloudStore: GroupRecordStore {
         return GroupAtomicWriteError.unconfirmed(other)
     }
 }
-#endif

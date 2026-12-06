@@ -1,8 +1,9 @@
-#if DEBUG
 import CloudKit
 import SwiftUI
+#if DEBUG
 import UIKit
 import UniformTypeIdentifiers
+#endif
 
 struct GroupsView: View {
     let model: GroupsModel
@@ -27,9 +28,11 @@ struct GroupsView: View {
                         .disabled(model.account == nil || model.isStale)
                 }
                 NavigationLink("Resume Group Game") { ResumableGroupGamesView(model: model) }
+                #if DEBUG
                 NavigationLink("Account Diagnostic") {
                     GroupAccountDiagnosticView(model: model)
                 }
+                #endif
                 if let issue = model.refreshIssue {
                     Section {
                         Text(model.isStale ? "Couldn’t refresh iCloud. Showing saved groups." : issue)
@@ -172,11 +175,14 @@ private struct ResumableGroupGamesView: View {
         .task(id: LoadKey(account: model.scoringAccount, session: model.accountGeneration, scopes: Set(model.groups.map(\.scope)),
                           journal: model.gameSync.changeID)) { load() }
         .refreshable { load() }
+        #if DEBUG
         .onChange(of: visibilityTrace(visible), initial: true) { _, message in
             if let message { GroupAccountLaunchDiagnostic.activeTrace?.record(message, scoringAccount: model.scoringAccount) }
         }
+        #endif
     }
 
+    #if DEBUG
     private func visibilityTrace(_ visible: [GroupGameJournal.ResumeItem]) -> String? {
         guard let trace = GroupAccountLaunchDiagnostic.activeTrace else { return nil }
         guard model.scoringAccount != nil else { return "Resume screen · scoring identity unresolved" }
@@ -190,6 +196,7 @@ private struct ResumableGroupGamesView: View {
         let outcome = if testForReview { "available for review" } else if testVisible { "visible" } else if testInResults { "excluded by screen · group scope no longer matches memory" } else { "absent from the last journal scan" }
         return "Resume screen · \(visible.count) resumable · \(games.review.count) for review · test group \(outcome) · memory \(GroupAccountLaunchDiagnostic.groupSummary(model.groups))"
     }
+    #endif
 
     private func load() {
         do {
@@ -205,6 +212,7 @@ private struct ResumableGroupGamesView: View {
     }
 }
 
+#if DEBUG
 private struct GroupAccountDiagnosticView: View {
     let model: GroupsModel
     @AppStorage(GroupAccountLaunchDiagnostic.nextLaunchModeKey)
@@ -301,6 +309,7 @@ private struct GroupAccountDiagnosticView: View {
         }
     }
 }
+#endif
 
 private enum GroupSheet: Identifiable {
     case create(GroupsModel.GroupCreationContext?)
@@ -491,4 +500,3 @@ struct GroupActionStatus: View {
         if let issue = model.actionIssue { Text(issue).foregroundStyle(.secondary) }
     }
 }
-#endif

@@ -61,7 +61,6 @@ enum GroupMemberDisplayName {
     }
 }
 
-#if DEBUG
 struct GroupPlayerIdentity: Equatable, Identifiable {
     let id: UUID
     let groupID: UUID
@@ -76,4 +75,3 @@ struct GroupPlayerDraft {
     let id: UUID
     let displayName: String
 }
-#endif

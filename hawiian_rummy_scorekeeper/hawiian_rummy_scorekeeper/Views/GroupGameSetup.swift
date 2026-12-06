@@ -1,29 +1,32 @@
-#if DEBUG
 import SwiftUI
 
 struct GroupGameSetupLifecycle: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
-    let setup: GroupGameSetup
+    let setup: GroupGameSetup?
     let showsGroups: Bool
 
-    private var rosterLoadKey: GroupGameSetup.LoadKey? { showsGroups ? setup.loadKey : nil }
+    private var rosterLoadKey: GroupGameSetup.LoadKey? { showsGroups ? setup?.loadKey : nil }
 
-    func body(content: Content) -> some View {
-        content
-            .interactiveDismissDisabled(setup.isSaving)
-            .onAppear { setup.setPickerActive(showsGroups) }
-            .onDisappear { setup.setPickerActive(false) }
-            .onChange(of: showsGroups) { _, showsGroups in setup.setPickerActive(showsGroups) }
-            .onChange(of: scenePhase, initial: true) { _, phase in
-                setup.setSceneActive(phase == .active, isBackground: phase == .background)
-            }
-            .onChange(of: setup.choicesContext) { _, _ in setup.updateChoices() }
-            .task(id: rosterLoadKey) {
-                if showsGroups { await setup.loadRoster() }
-            }
-            .onChange(of: setup.groups.account) { previous, _ in
-                if previous != nil { setup.accountChanged() }
-            }
+    @ViewBuilder func body(content: Content) -> some View {
+        if let setup {
+            content
+                .interactiveDismissDisabled(setup.isSaving)
+                .onAppear { setup.setPickerActive(showsGroups) }
+                .onDisappear { setup.setPickerActive(false) }
+                .onChange(of: showsGroups) { _, showsGroups in setup.setPickerActive(showsGroups) }
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    setup.setSceneActive(phase == .active, isBackground: phase == .background)
+                }
+                .onChange(of: setup.choicesContext) { _, _ in setup.updateChoices() }
+                .task(id: rosterLoadKey) {
+                    if showsGroups { await setup.loadRoster() }
+                }
+                .onChange(of: setup.groups.account) { previous, _ in
+                    if previous != nil { setup.accountChanged() }
+                }
+        } else {
+            content
+        }
     }
 }
 
@@ -116,4 +119,3 @@ struct GroupGameSetupFields: View {
         .disabled(!setup.canEditSelection)
     }
 }
-#endif

@@ -16,13 +16,17 @@ struct NewGameView: View {
     @FocusState private var isNameFieldFocused: Bool
     @ScaledMetric(relativeTo: .body) private var selectionBadgeSize: CGFloat = 34
     let onStart: (Game) -> Void
-    #if DEBUG
-    var onStartGroup: (GroupGameRoute) -> Void = { _ in }
+    let onStartGroup: (GroupGameRoute) -> Void
     @State private var scope = Scope.personal
-    @State private var groupSetup = GroupGameSetup(groups: .shared)
+    @State private var groupSetup: GroupGameSetup?
 
     private enum Scope { case personal, group }
-    #endif
+
+    init(groups: GroupsModel?, onStart: @escaping (Game) -> Void, onStartGroup: @escaping (GroupGameRoute) -> Void) {
+        self.onStart = onStart
+        self.onStartGroup = onStartGroup
+        _groupSetup = State(initialValue: groups.map { GroupGameSetup(groups: $0) })
+    }
 
     private var players: [PlayerProfile] { storedPlayers.filter { !deletionTargets.players.contains($0.id) } }
     private var availablePlayers: [PlayerProfile] { PlayerProfile.orderedActivePlayers(players) }
@@ -45,23 +49,21 @@ struct NewGameView: View {
     var body: some View {
         NavigationStack {
             Form {
-                #if DEBUG
-                Section("Game Type") {
-                    Picker("Game Type", selection: $scope) {
-                        Text("Personal Game").tag(Scope.personal)
-                        Text("Group Game").tag(Scope.group)
+                if let groupSetup {
+                    Section("Game Type") {
+                        Picker("Game Type", selection: $scope) {
+                            Text("Personal Game").tag(Scope.personal)
+                            Text("Group Game").tag(Scope.group)
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(!groupSetup.canEditSelection)
                     }
-                    .pickerStyle(.segmented)
-                    .disabled(!groupSetup.canEditSelection)
                 }
-                if scope == .group {
+                if scope == .group, let groupSetup {
                     GroupGameSetupFields(setup: groupSetup)
                 } else {
                     personalSections
                 }
-                #else
-                personalSections
-                #endif
             }
             .scrollContentBackground(.hidden)
             .listSectionSpacing(10)
@@ -85,9 +87,7 @@ struct NewGameView: View {
                     newPlayerName = ""
                 }
             }
-            #if DEBUG
             .modifier(GroupGameSetupLifecycle(setup: groupSetup, showsGroups: scope == .group))
-            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -195,29 +195,19 @@ struct NewGameView: View {
     }
 
     private var canStart: Bool {
-        #if DEBUG
-        if scope == .group { return groupSetup.canStart }
-        #endif
+        if scope == .group { return groupSetup?.canStart == true }
         return selection.count >= 2
     }
 
-    private var isStartingGroup: Bool {
-        #if DEBUG
-        return groupSetup.isSaving
-        #else
-        return false
-        #endif
-    }
+    private var isStartingGroup: Bool { groupSetup?.isSaving == true }
 
     private func startGame() {
-        #if DEBUG
-        if scope == .group {
+        if scope == .group, let groupSetup {
             Task {
                 if let game = await groupSetup.start() { onStartGroup(game) }
             }
             return
         }
-        #endif
         let trimmedTitle = (customTitle ?? suggestedTitle).trimmingCharacters(in: .whitespacesAndNewlines)
         let game = Game(title: trimmedTitle.isEmpty ? suggestedTitle : trimmedTitle, players: selection)
         context.insert(game)

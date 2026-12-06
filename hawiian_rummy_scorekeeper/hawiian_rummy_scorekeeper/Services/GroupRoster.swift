@@ -1,4 +1,3 @@
-#if DEBUG
 import CloudKit
 import CryptoKit
 import Foundation
@@ -332,4 +331,3 @@ struct GroupRoster {
         value.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 }
-#endif

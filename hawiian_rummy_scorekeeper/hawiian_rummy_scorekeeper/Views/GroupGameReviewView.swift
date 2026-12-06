@@ -1,4 +1,3 @@
-#if DEBUG
 import SwiftUI
 
 struct GroupGameReviewView: View {
@@ -235,4 +234,3 @@ struct GroupGameReviewConnectionRequired: View {
         ))
     }
 }
-#endif

@@ -1,37 +1,24 @@
 import SwiftUI
 import SwiftData
-#if DEBUG
 import CloudKit
 import Network
-
-extension GroupsModel {
-    static let shared = GroupsModel(containerIdentifier: hawiian_rummy_scorekeeperApp.cloudKitContainerID,
-                                    refreshDiagnostics: GroupAccountLaunchDiagnostic.activeTrace?.refreshTimeline)
-}
-#endif
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var gameNight = GameNightCoordinator()
     @State private var isShowingWelcome = true
-    #if DEBUG
-    @State private var groups = GroupsModel.shared
+    @State private var groupsAccess = GroupsAccess.shared
     @State private var selectedTab = 0
     private var shouldPollInvitations: Bool {
-        scenePhase == .active && selectedTab == 4 && groups.hasPollableInvitations
+        scenePhase == .active && selectedTab == 4 && groupsAccess.model?.hasPollableInvitations == true
     }
-    #endif
 
     var body: some View {
         Group {
             if isShowingWelcome {
                 WelcomeView(isPresented: $isShowingWelcome)
             } else {
-                #if DEBUG
-                MainTabView(groups: groups, selectedTab: $selectedTab)
-                #else
-                MainTabView()
-                #endif
+                MainTabView(groupsAccess: groupsAccess, selectedTab: $selectedTab)
             }
         }
         .tint(.grammyPurple)
@@ -41,22 +28,28 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             gameNight.setSceneActive(phase == .active)
-            #if DEBUG
-            groups.setGameSyncForeground(phase == .active)
-            if phase == .active { Task { await groups.refresh(trigger: .foreground) } }
-            #endif
+            if phase == .active { Task { await groupsAccess.verify() } }
         }
-        #if DEBUG
-        .task {
+        .onChange(of: scenePhase == .active && groupsAccess.model != nil, initial: true) { _, active in
+            guard let groups = groupsAccess.model else { return }
+            groups.setGameSyncForeground(active)
+            if active { Task { await groups.refresh(trigger: .foreground) } }
+        }
+        .task(id: groupsAccess.model != nil) {
+            let groups = groupsAccess.model
             let monitor = NWPathMonitor()
             var observer = GroupsModel.NetworkPathObserver<GroupsModel.NetworkPathConfiguration>()
             for await path in monitor {
                 guard !Task.isCancelled else { break }
-                groups.receiveNetworkPath(path, observer: &observer)
+                if let groups {
+                    groups.receiveNetworkPath(path, observer: &observer)
+                } else if path.status == .satisfied {
+                    await groupsAccess.verify()
+                }
             }
         }
         .task(id: shouldPollInvitations) {
-            guard shouldPollInvitations else { return }
+            guard shouldPollInvitations, let groups = groupsAccess.model else { return }
             var delay = 8
             while !Task.isCancelled && shouldPollInvitations {
                 do { try await Task.sleep(for: .seconds(delay)) }
@@ -66,31 +59,27 @@ struct ContentView: View {
                 delay = min(delay * 2, 60)
             }
         }
-        .onChange(of: groups.invitationRoute, initial: true) {
-            if groups.nativeInvitation != nil {
-                isShowingWelcome = false
-                selectedTab = 4
-                if scenePhase == .active { Task { await groups.refresh(trigger: .invitationDelivery) } }
+        .onChange(of: groupsAccess.invitationRoute, initial: true) { _, route in
+            guard route > 0 else { return }
+            isShowingWelcome = false
+            selectedTab = 4
+            if scenePhase == .active, let groups = groupsAccess.model {
+                Task { await groups.refresh(trigger: .invitationDelivery) }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
-            Task { await groups.accountDidChange() }
+            Task { await groupsAccess.model?.accountDidChange() }
         }
-        #endif
     }
 }
 
 private struct MainTabView: View {
-    #if DEBUG
-    let groups: GroupsModel
+    let groupsAccess: GroupsAccess
     @Binding var selectedTab: Int
-    #else
-    @State private var selectedTab = 0
-    #endif
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            HomeView()
+            HomeView(groups: groupsAccess.model)
                 .tabItem { Label("Home", systemImage: "house.fill") }
                 .tag(0)
             GamesView()
@@ -102,15 +91,28 @@ private struct MainTabView: View {
             LifetimeLeaderboardView()
                 .tabItem { Label("Records", systemImage: "trophy.fill") }
                 .tag(3)
-            #if DEBUG
-            GroupsView(model: groups)
-                .tabItem { Label("Groups", systemImage: "person.3.fill") }
-                .tag(4)
-            #else
-            NavigationStack { RulesView() }
-                .tabItem { Label("Rules", systemImage: "book.closed.fill") }
-                .tag(4)
-            #endif
+            Group {
+                if let groups = groupsAccess.model {
+                    GroupsView(model: groups)
+                } else {
+                    NavigationStack {
+                        ContentUnavailableView {
+                            Label("Groups Unavailable", systemImage: "person.3")
+                        } description: {
+                            Text("Connect to iCloud to verify access to Groups.")
+                        } actions: {
+                            if groupsAccess.isVerifying {
+                                ProgressView("Checking Groups…")
+                            } else {
+                                Button("Try Again") { Task { await groupsAccess.verify() } }
+                            }
+                        }
+                        .navigationTitle("Groups")
+                    }
+                }
+            }
+            .tabItem { Label("Groups", systemImage: "person.3.fill") }
+            .tag(4)
         }
         .toolbarBackground(Color.softPurpleBackground, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)

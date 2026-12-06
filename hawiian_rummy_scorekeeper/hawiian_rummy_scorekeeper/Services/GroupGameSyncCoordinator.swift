@@ -1,4 +1,3 @@
-#if DEBUG
 import CloudKit
 import Foundation
 import Observation
@@ -23,8 +22,12 @@ final class GroupGameSyncCoordinator {
         let serverUntil: Date
     }
 
+    #if DEBUG
     static let pauseKey = "debug.groupGameSync.pauseAutomaticReplay"
     private(set) var automaticReplayPaused: Bool
+    #else
+    let automaticReplayPaused = false
+    #endif
     private(set) var changeID = UUID()
     private var active: [GroupGameJournal.Scope: String] = [:]
     @ObservationIgnored private var worker: Task<Void, Never>?
@@ -35,16 +38,20 @@ final class GroupGameSyncCoordinator {
 
     init(now: @escaping () -> Date = { .now }) {
         self.now = now
+        #if DEBUG
         automaticReplayPaused = ProcessInfo.processInfo.environment["RUMMY_PAUSE_GROUP_SCORE_REPLAY"] == "1" ||
             UserDefaults.standard.bool(forKey: Self.pauseKey)
         if automaticReplayPaused { UserDefaults.standard.set(true, forKey: Self.pauseKey) }
+        #endif
     }
 
+    #if DEBUG
     func setAutomaticReplayPaused(_ paused: Bool) {
         automaticReplayPaused = paused
         UserDefaults.standard.set(paused, forKey: Self.pauseKey)
         changeID = UUID()
     }
+    #endif
 
     func isRunning(_ scope: GroupGameJournal.Scope) -> Bool { active[scope] != nil }
 
@@ -65,9 +72,11 @@ final class GroupGameSyncCoordinator {
     func status(for entry: GroupGameJournal.Entry) -> String {
         if entry.needsReview { return entry.syncStatus }
         if let progress = active[entry.scope], !entry.operations.isEmpty { return progress }
+        #if DEBUG
         if automaticReplayPaused, entry.operations.first?.state == .pendingSync {
             return "Waiting to sync · Automatic replay paused"
         }
+        #endif
         return entry.syncStatus
     }
 
@@ -303,4 +312,3 @@ final class GroupGameSyncCoordinator {
         }
     }
 }
-#endif

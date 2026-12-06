@@ -1,4 +1,3 @@
-#if DEBUG
 import CloudKit
 import Foundation
 
@@ -537,4 +536,3 @@ private extension GroupCloudStore {
         }
     }
 }
-#endif

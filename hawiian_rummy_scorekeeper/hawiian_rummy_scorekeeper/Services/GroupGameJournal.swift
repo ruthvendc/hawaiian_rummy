@@ -1,4 +1,3 @@
-#if DEBUG
 import Foundation
 import SwiftData
 
@@ -423,4 +422,3 @@ final class GroupGameJournal {
         return GroupRoster.digest(String(decoding: try encoder.encode(value), as: UTF8.self))
     }
 }
-#endif
