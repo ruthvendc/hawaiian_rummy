@@ -1,6 +1,7 @@
 import CloudKit
 import Foundation
 import Network
+import Observation
 import SwiftData
 
 extension GroupGameChecks {
@@ -17,6 +18,15 @@ extension GroupGameChecks {
         try await staleReplayDenial()
         try await reviewGameAvailability()
         try await ownerDeletionRetryAfterRead()
+        try await discardWholeChangeSet()
+        try await discardMembershipAndLifecycle()
+        try await discardRejectsInvalidEvidence()
+        try await resolutionReservations()
+        try await resolutionAuthorizationFences()
+        try await reconcileBlockedReceipts()
+        try await reconcileReadback()
+        try await ordinaryRefreshAfterDiscard()
+        try await ordinaryRefreshScopeFences()
     }
 
     private static func networkPathReplay() async throws {
@@ -875,6 +885,715 @@ extension GroupGameChecks {
                   "Retry recovers the same owner deletion receipt without another write")
     }
 
+    private static func discardWholeChangeSet() async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        let actions = (1...7).map { reviewHand(sample, number: $0, points: $0) } +
+            [reviewHand(sample, number: 1, points: 55), .startNextRound,
+             reviewHand(sample, round: 2, number: 1, points: 99), .complete]
+        let pending = try sample.queue(actions, in: journal)
+        try await expect(GroupGameJournalError.invalidEntry, "Ordinary pending work cannot be explicitly discarded") {
+            try journal.discard(pending)
+        }
+        try journal.deferRetry(until: .now.addingTimeInterval(120))
+        let blocked = try require(journal.flagForReview(), "Local-only change set")
+        let group = reviewGroup(sample)
+        let creation = sample.fixture.creation()
+        _ = try await sample.member.perform(creation)
+        let sibling = GroupGameJournal.Game(store: journal.store,
+            scope: .init(namespace: sample.scope.namespace, route: .init(group: group, gameID: creation.gameID)))
+        let access = try await sample.member.authorize()
+        let siblingBase = try await sample.member.load(creation.gameID)
+        let siblingEntry = try require(sibling.recordConfirmed(siblingBase, access: access), "Unrelated journal")
+        let groups = await reviewGroups(sample, journal: journal.store)
+        let siblingContext = try require(groups.gameResolutionContext(for: sibling.scope), "Sibling game context")
+        try await expect(GroupGameResolutionError.stale, "A different game’s context cannot authorize this change set") {
+            _ = try await groups.resolveGameReview(blocked, context: siblingContext, action: .discard,
+                reads: discardReads { throw ReviewFailure("A sibling game reached authorization") }, isRequested: { true })
+        }
+        var membershipReads = 0
+        let reads = discardReads {
+            membershipReads += 1
+            return access
+        }
+        let review = GroupGameReviewModel(scope: sample.scope, groups: groups,
+            readShared: { (sample.base, access) }, resolutionReads: reads)
+        await review.refresh()
+        guard case .discard(let confirmation) = review.resolutionOffer else { throw ReviewFailure("Discard offer missing") }
+        let original = try persistedJournalBytes(sample)
+        let before = sample.fixture.transport.commits
+        try check(confirmation.changeCount == actions.count && membershipReads == 0,
+                  "Reviewing the confirmation, then cancelling it, performs no resolution work")
+        try check(try persistedJournalBytes(sample) == original, "Presenting the confirmation preserves journal bytes")
+
+        sample.failNextSave = true
+        await review.discard(confirmation)
+        try check(try sample.open().load() == blocked && persistedJournalBytes(sample) == original &&
+                  membershipReads == 1 && review.resolutionMessage?.contains("still here") == true &&
+                  !groups.gameSync.isRunning(sample.scope), "Failed local save preserves every operation on reopen and releases the scope")
+        let changeID = groups.gameSync.changeID
+        await review.discard(confirmation)
+        guard case .resolved("Local changes discarded.") = review.state else { throw ReviewFailure("Discard success state missing") }
+        let saved = try require(sample.open().load(), "Reopened discarded journal")
+        try check(saved.operations.isEmpty && !saved.needsReview && !saved.canResume && !saved.isEligible &&
+                  saved.confirmed == blocked.confirmed && saved.lastSequence == blocked.lastSequence &&
+                  saved.editID != blocked.editID && saved.retryNotBefore == nil && groups.gameSync.changeID != changeID,
+                  "One durable save removes the full set, preserves the checkpoint and clears obsolete local eligibility")
+        try check(try sibling.load() == siblingEntry && sample.fixture.transport.commits == before && membershipReads == 2,
+                  "Discard leaves the sibling and authoritative records intact")
+        try await expect(GroupGameError.invalidTransition, "Offline append cannot reuse discarded eligibility") {
+            _ = try journal.append(actions[0], editID: saved.editID, submitImmediately: false)
+        }
+        let verified = try require(journal.recordConfirmed(sample.base, access: access), "Fresh ordinary read")
+        let subsequent = try journal.append(actions[0], editID: verified.editID, submitImmediately: false)
+        _ = try journal.flagForReview()
+        await review.discard(confirmation)
+        try check(try sample.open().load()?.operations.first?.request.id == subsequent.operations.first?.request.id,
+                  "Stale or repeated confirmation leaves subsequent scoring work alone")
+    }
+
+    private enum DiscardRefreshScenario: String, CaseIterable {
+        case unobservedConflict, observedConflict, oldFailure, oldCancellation, freshFailure, failedDiscard, newerConflict, newerPendingWork
+
+        var observesConflict: Bool { self != .unobservedConflict }
+    }
+
+    private static func ordinaryRefreshAfterDiscard() async throws {
+        var failures: [String] = []
+        for scenario in DiscardRefreshScenario.allCases {
+            do {
+                try await ordinaryRefreshAfterDiscard(scenario)
+            } catch {
+                failures.append("\(scenario.rawValue): \(error)")
+            }
+        }
+        if !failures.isEmpty { throw ReviewFailure(failures.joined(separator: "\n")) }
+    }
+
+    private static func ordinaryRefreshAfterDiscard(_ scenario: DiscardRefreshScenario) async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        let access = try await sample.member.authorize()
+        let seeded = try require(journal.recordConfirmed(sample.base, access: access), "Confirmed scorecard before the conflict")
+        let oldContext = try journal.refreshContext()
+        let groups = await reviewGroups(sample, journal: journal.store)
+        let reads = RequestGate<GroupGameScoring.Detail>()
+        let oldDetail = GroupGameScoring.Detail(game: sample.base, access: access, scorekeeperName: "You")
+        let makeReview = {
+            GroupGameReviewModel(scope: sample.scope, groups: groups, readShared: {
+                try await sample.member.loadWithAccess(sample.gameID)
+            }, resolutionReads: discardReads(authorize: sample.member.authorize))
+        }
+        let scoring = GroupGameScoring(hasGroup: { groups.containsGroup(reviewGroup(sample)) }, load: reads.read,
+            perform: { _ in throw ReviewFailure("A refresh attempted an authoritative write") },
+            journal: { journal }, coordinator: groups.gameSync,
+            noteGameUnavailable: { groups.noteGameUnavailableForReview(sample.scope) },
+            makeConflictReview: { _ in makeReview() })
+        scoring.online = true
+        let olderRefresh = Task { await scoring.refresh() }
+        await reads.waitForRequest(1)
+
+        let action = reviewHand(sample, number: 1, points: 42)
+        _ = try journal.append(action, editID: seeded.editID, submitImmediately: false)
+        let blocked = try require(journal.flagForReview(), "Local-only conflict while ordinary refresh waits")
+        if scenario.observesConflict { scoring.journalDidChange() }
+        try check(scoring.hasWorkToReview == scenario.observesConflict, "Only a notified model observes the conflict")
+        let review = scoring.conflictReview ?? makeReview()
+        await review.refresh()
+        guard case .discard(let confirmation) = review.resolutionOffer else { throw ReviewFailure("No discard offer") }
+
+        if scenario == .failedDiscard { sample.failNextSave = true }
+        await review.discard(confirmation)
+        let discarded = try require(journal.load(), "Journal after the discard attempt")
+        if scenario == .newerConflict || scenario == .newerPendingWork {
+            let fresh = try require(journal.recordConfirmed(sample.base, access: access), "Fresh read after discard")
+            _ = try journal.append(action, editID: fresh.editID, submitImmediately: false)
+            if scenario == .newerConflict { _ = try journal.flagForReview() }
+        }
+        if scenario.observesConflict { scoring.journalDidChange() }
+        let stillShowsConflict = scoring.hasWorkToReview
+        if scenario == .oldCancellation { olderRefresh.cancel() }
+        let oldResponse: Result<GroupGameScoring.Detail, Error> = switch scenario {
+        case .oldFailure: .failure(GroupGameError.gameNotFound)
+        case .oldCancellation: .failure(CancellationError())
+        default: .success(oldDetail)
+        }
+        reads.finish(0, with: oldResponse)
+        await olderRefresh.value
+
+        if scenario == .failedDiscard {
+            try check(try journal.load() == blocked && scoring.hasWorkToReview && scoring.conflictReview === review &&
+                      review.resolutionMessage?.contains("still here") == true && reads.count == 1,
+                      "Failed discard preserves the original conflict and keeps it inspectable")
+            return
+        }
+        guard case .resolved("Local changes discarded.") = review.state else {
+            throw ReviewFailure("The existing review sheet lost its successful result")
+        }
+        if scenario == .newerConflict {
+            let newer = try require(journal.load(), "Newer conflict")
+            try check(stillShowsConflict && scoring.hasWorkToReview && newer.hasWorkToReview &&
+                      newer.operations.first?.request.id != blocked.operations.first?.request.id && reads.count == 1,
+                      "An old resolution notification cannot clear a newer conflict")
+            let newerReview = try require(scoring.conflictReview, "Review of newer local work")
+            await newerReview.refreshIfNeeded()
+            guard case .ready(let inspection, _, _) = newerReview.state else {
+                throw ReviewFailure("The new conflict inherited the previous review’s resolved state")
+            }
+            try check(inspection.operations.first?.id == newer.operations.first?.request.id, "Open the newer conflict")
+            return
+        }
+        if scenario == .newerPendingWork {
+            let newer = try require(journal.load(), "Newer ordinary work")
+            try check(!stillShowsConflict && !scoring.hasWorkToReview && !newer.operations.isEmpty &&
+                      !newer.needsReview && newer.operations.first?.request.id != blocked.operations.first?.request.id &&
+                      reads.count == 1, "A delayed resolution notification preserves newer ordinary work")
+            return
+        }
+
+        try check(discarded.confirmed.header.version == oldDetail.game.header.version && discarded.editID != blocked.editID &&
+                  (try journal.load()) == discarded && !discarded.isEligible && !scoring.canScore && !scoring.hasLiveSnapshot,
+                  "The equal-revision reply cannot restore old authority or alter the cleared journal")
+        try check(!stillShowsConflict && !scoring.hasWorkToReview && scoring.conflictReview == nil,
+                  "The parent clears the conflict while its older refresh is still suspended")
+        try check(groups.gameReviewContext(for: sample.scope)?.gameUnavailable == false,
+                  "An obsolete game-read error cannot mark the resolved game unavailable")
+        if scenario == .unobservedConflict {
+            try await expect(GroupGameJournalError.staleEditor, "Persistence independently rejects the old refresh context") {
+                _ = try journal.recordConfirmed(oldDetail.game, access: oldDetail.access, refreshing: oldContext)
+            }
+            try check(try journal.load() == discarded, "Rejected writeback leaves the post-discard row intact")
+        }
+        let refresh = scenario.observesConflict ? nil : Task { await scoring.refresh() }
+        await reads.waitForRequest(2)
+        // The follow-up was started from the clean journal. It can establish current eligibility on success.
+        reads.finish(1, with: scenario == .freshFailure ? .failure(CKError(.networkFailure)) : .success(oldDetail))
+        await refresh?.value
+        while scoring.isRefreshing {
+            await withCheckedContinuation { continuation in
+                withObservationTracking { _ = scoring.isRefreshing } onChange: { continuation.resume() }
+            }
+        }
+        let current = try require(journal.load(), "Journal after the fresh ordinary refresh")
+        try check(current.operations.isEmpty && !current.needsReview && current.lastSequence == discarded.lastSequence &&
+                  !scoring.hasWorkToReview && reads.count == 2, "Exactly one follow-up converges without restoring old work")
+        if scenario == .freshFailure {
+            try check(current == discarded && !scoring.canScore && !scoring.hasLiveSnapshot && scoring.loadIssue != nil,
+                      "Failed follow-up leaves offline scoring disabled")
+        } else {
+            try check(current.isEligible && scoring.canScore && scoring.hasLiveSnapshot && scoring.detail?.game == sample.base,
+                      "A read begun after discard can establish the current scorekeeper’s eligibility")
+        }
+    }
+
+    private static func ordinaryRefreshScopeFences() async throws {
+        for scenario in ["different game", "different account", "old membership denial", "current membership denial", "current unavailable game"] {
+            let sample = try await ReplayFixture()
+            defer { sample.cleanup() }
+            let journal = try sample.open()
+            let access = try await sample.member.authorize()
+            let seeded = try require(journal.recordConfirmed(sample.base, access: access), "Original scorecard")
+            let sibling = try await ReplayFixture()
+            defer { sibling.cleanup() }
+            let siblingJournal = try sibling.open()
+            let siblingAccess = try await sibling.member.authorize()
+            let siblingEntry = try require(siblingJournal.recordConfirmed(sibling.base, access: siblingAccess), "Unrelated game")
+            let groups = await reviewGroups(sample, journal: journal.store)
+            let reads = RequestGate<GroupGameScoring.Detail>()
+            var current = journal
+            let scoring = GroupGameScoring(
+                hasGroup: { groups.scoringAccount == sample.scope.namespace.account && groups.containsGroup(reviewGroup(sample)) },
+                load: reads.read, perform: { _ in throw ReviewFailure("Read attempted a write") },
+                journal: { current }, coordinator: groups.gameSync,
+                noteGameUnavailable: { groups.noteGameUnavailableForReview(sample.scope) })
+            scoring.online = true
+            let prior = Task { await scoring.refresh() }
+            await reads.waitForRequest(1)
+            switch scenario {
+            case "different game", "old membership denial": current = siblingJournal
+            case "different account":
+                await groups.refresh(accountID: { "Replacement account" }, discover: { .init(groups: []) })
+            default: break
+            }
+            let response: Result<GroupGameScoring.Detail, Error> = switch scenario {
+            case "old membership denial", "current membership denial": .failure(GroupRosterError.accessLost)
+            case "current unavailable game": .failure(GroupGameError.gameNotFound)
+            default: .success(.init(game: sample.base, access: access, scorekeeperName: "You"))
+            }
+            reads.finish(0, with: response)
+            await prior.value
+            let isCurrentDenial = scenario == "current membership denial"
+            let isCurrentUnavailable = scenario == "current unavailable game"
+            try check(!scoring.hasLiveSnapshot && (try siblingJournal.load()) == siblingEntry && reads.count == 1,
+                      "A fenced refresh cannot publish stale authority or mutate an unrelated game")
+            if isCurrentDenial || isCurrentUnavailable {
+                try check(try journal.load()?.isEligible == false, "A current definitive error preserves the ordinary journal hide behavior")
+            } else {
+                try check(try journal.load() == seeded, "A superseded callback leaves the original journal intact")
+            }
+            if isCurrentDenial || scenario == "old membership denial" {
+                try check(scoring.canView != isCurrentDenial, "Only a current membership denial invalidates the model")
+            }
+            if isCurrentUnavailable {
+                try check(groups.gameReviewContext(for: sample.scope)?.gameUnavailable == true,
+                          "A current missing-game result still updates the exact scope")
+            }
+        }
+    }
+
+    private static func discardMembershipAndLifecycle() async throws {
+        for scenario in ["former scorekeeper", "completed", "cancelled", "deleted", "missing", "transient"] {
+            let sample = try await ReplayFixture()
+            defer { sample.cleanup() }
+            let journal = try blockedJournal(sample)
+            let group = reviewGroup(sample)
+            let reader = sample.fixture.games(.reader, account: sample.scope.namespace.account)
+            func operation(_ action: GroupGameOperation.Action) -> GroupGameOperation {
+                .init(id: UUID(), groupID: group.id, gameID: sample.gameID, expectedVersion: sample.base.header.version, action: action)
+            }
+            switch scenario {
+            case "former scorekeeper":
+                _ = try await sample.owner.perform(operation(.reassignScorekeeper(participantKey: sample.fixture.scorekeeperKey("owner-participant"))))
+            case "completed":
+                _ = try await sample.member.perform(operation(.complete))
+            case "cancelled":
+                _ = try await sample.owner.perform(operation(.cancel))
+            case "deleted":
+                _ = try await sample.owner.perform(operation(.delete))
+            default: break
+            }
+            let groups = await reviewGroups(sample, journal: journal.store)
+            let resolution = discardReads(authorize: reader.authorize)
+            let review = GroupGameReviewModel(scope: sample.scope, groups: groups, readShared: {
+                try await GroupGameReviewModel.readAuthorized(load: {
+                    if scenario == "missing" { throw GroupGameError.gameNotFound }
+                    if scenario == "transient" { throw CKError(.networkFailure) }
+                    return try await reader.load(sample.gameID)
+                }, authorize: reader.authorize)
+            }, resolutionReads: resolution)
+            await review.refresh()
+            if scenario == "transient" {
+                guard case .connectionRequired = review.state, case .hidden = review.resolutionOffer else {
+                    throw ReviewFailure("A transient game read must not enable generic discard")
+                }
+                continue
+            }
+            let generic = scenario == "deleted" || scenario == "missing"
+            if generic {
+                guard case .gameUnavailable = review.state, case .unavailable = review.resolutionOffer else {
+                    throw ReviewFailure("Game unavailability alone must not authorize discard")
+                }
+                await review.refreshIfNeeded()
+                guard case .gameUnavailable = review.state, !groups.isGameReviewVerified(sample.scope),
+                      try groups.loadGameReviewEntry(sample.scope) == nil else {
+                    throw ReviewFailure("Membership-only authorization exposed unavailable game details")
+                }
+            }
+            guard case .discard(let confirmation) = review.resolutionOffer else {
+                throw ReviewFailure("Verified reader could not discard in scenario \(scenario)")
+            }
+            try check(confirmation.changeCount == (generic ? nil : 1), "The unavailable-game confirmation is generic")
+            let before = sample.fixture.transport.commits
+            await review.discard(confirmation)
+            guard case .resolved = review.state else { throw ReviewFailure("Reader discard did not resolve \(scenario)") }
+            try check(try sample.open().load()?.operations.isEmpty == true && sample.fixture.transport.commits == before,
+                      "Membership-only discard sends zero authoritative writes in \(scenario)")
+            if generic {
+                let reopened = GroupGameReviewModel(scope: sample.scope, groups: groups, readShared: {
+                    throw ReviewFailure("A deleted-game review attempted to load protected details")
+                }, resolutionReads: resolution)
+                await reopened.refresh()
+                guard case .gameUnavailable = reopened.state, case .unavailable = reopened.resolutionOffer,
+                      reopened.resolutionMessage == nil else {
+                    throw ReviewFailure("A cleared deleted-game journal must not be reported as damaged or unverified")
+                }
+            }
+        }
+    }
+
+    private static func discardRejectsInvalidEvidence() async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try blockedJournal(sample)
+        let valid = try require(journal.load(), "Valid change set")
+        let context = try journalContext(sample)
+        let row = try require(context.fetch(FetchDescriptor<GroupGameJournalRecord>()).first, "Persisted change set")
+        var inconsistent = valid
+        inconsistent.operations[0].committedVersion = sample.base.header.version
+        var boundary = valid
+        boundary.lastSequence += 1
+        var dependency = valid
+        let first = valid.operations[0].request
+        dependency.operations[0].request = .init(id: first.id, groupID: first.groupID, gameID: first.gameID,
+            expectedVersion: nil, action: reviewHand(sample, number: 2, points: 2))
+        for entry in [inconsistent, boundary, dependency] {
+            row.payload = try JSONEncoder().encode(entry)
+            try context.save()
+            try await expect(GroupGameResolutionError.ineligible, "Inconsistent or invalid local sequence must be retained") {
+                try journal.discard(entry)
+            }
+            try check(try journal.load() == entry, "Rejected discard preserves the invalid entry")
+        }
+        row.payload = Data("invalid JSON".utf8)
+        try context.save()
+        do {
+            try journal.discard(valid)
+            throw ReviewFailure("Unreadable journal was discarded")
+        } catch is DecodingError {
+            try check(try persistedJournalBytes(sample).values.first == row.payload, "Unreadable bytes are preserved")
+        }
+    }
+
+    private static func discardReads(authorize: @escaping () async throws -> GroupRosterAccess) -> GroupsModel.GameResolutionReads {
+        .init(authorize: authorize, receipt: { _ in throw ReviewFailure("Discard read a receipt") },
+              load: { throw ReviewFailure("Discard read a game") })
+    }
+
+    private static func resolutionReservations() async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        let groups = await reviewGroups(sample, journal: journal.store)
+        groups.setGameSyncForeground(false)
+        let sync = groups.gameSync
+        let wasPaused = sync.automaticReplayPaused
+        if wasPaused { sync.setAutomaticReplayPaused(false) }
+        defer { if wasPaused { sync.setAutomaticReplayPaused(true) } }
+        let access = try await sample.member.authorize()
+        let actions = [reviewHand(sample, number: 1, points: 12), reviewHand(sample, number: 2, points: 24)]
+        _ = try sample.queue(actions, in: journal)
+        let preflight = ReviewReadGate()
+        var submissions = 0
+        let replay = sample.job(journal, load: preflight.read, send: { _ in
+            submissions += 1
+            throw ReviewFailure("Replay submitted a head after the conflict changed")
+        })
+        let activeReplay = Task { await sync.run(replay, automatic: true) }
+        await preflight.waitForRequest(1)
+        let blocked = try require(journal.flagForReview(), "Review state while replay is suspended before prepare")
+        groups.setGameSyncForeground(true)
+        let context = try require(groups.gameResolutionContext(for: sample.scope), "Online context")
+        let auth = RequestGate<GroupRosterAccess>()
+        let reads = discardReads(authorize: auth.read)
+        try await expect(GroupGameResolutionError.busy, "Discard must respect active automatic replay") {
+            _ = try await groups.resolveGameReview(blocked, context: context, action: .discard,
+                                                   reads: discardReads { access }, isRequested: { true })
+        }
+        try check(sync.isRunning(sample.scope), "Discard must leave the preflight reservation intact")
+        preflight.finish(0, with: .success((sample.base, access)))
+        _ = await activeReplay.value
+        try check(try journal.load() == blocked && submissions == 0, "Obsolete preflight cannot freeze or submit the head")
+
+        let discard = Task {
+            try await groups.resolveGameReview(blocked, context: context, action: .discard, reads: reads, isRequested: { true })
+        }
+        await auth.waitForRequest(1)
+        try check(sync.isRunning(sample.scope), "Fresh authorization holds the same scope reservation")
+        _ = await sync.run(replay)
+        _ = await sync.run(replay, automatic: true)
+        try await expect(GroupGameResolutionError.busy, "A duplicate discard cannot take over the reservation") {
+            _ = try await groups.resolveGameReview(blocked, context: context, action: .discard,
+                                                   reads: discardReads { access }, isRequested: { true })
+        }
+
+        let other = try await ReplayFixture()
+        defer { other.cleanup() }
+        let otherJournal = try other.open()
+        _ = try other.queue([reviewHand(other, number: 1, points: 7)], in: otherJournal)
+        _ = await sync.run(other.job(otherJournal), automatic: true)
+        try check(try otherJournal.load()?.operations.isEmpty == true && other.fixture.transport.commits == 2,
+                  "Unrelated automatic replay can finish while the discard scope is reserved")
+        auth.finish(0, with: .success(access))
+        _ = try await discard.value
+        _ = await sync.run(replay, automatic: true)
+        try check(try journal.load()?.operations.isEmpty == true && !sync.isRunning(sample.scope) && submissions == 0,
+                  "Manual and queued automatic jobs reload the journal and cannot freeze a cleared head")
+
+        let saved = try require(otherJournal.load(), "Unrelated replay checkpoint")
+        let queued = try otherJournal.append(reviewHand(other, number: 2, points: 18), editID: saved.editID, submitImmediately: false)
+        let scheduler = GroupGameSyncCoordinator()
+        if scheduler.automaticReplayPaused { scheduler.setAutomaticReplayPaused(false) }
+        defer { if wasPaused { scheduler.setAutomaticReplayPaused(true) } }
+        let scan = AsyncStream<Void>.makeStream()
+        let barrier = GroupGameSyncCoordinator.Job(journal: journal, isCurrent: {
+            scan.continuation.finish()
+            return true
+        }, load: replay.load, receipt: replay.receipt, submit: replay.submit)
+        try await scheduler.withResolution(other.scope) {
+            scheduler.schedule { [other.job(otherJournal), barrier] }
+            for await _ in scan.stream {}
+            try check(try otherJournal.load() == queued && other.fixture.transport.commits == 2,
+                      "The automatic worker leaves a pending head untouched while a resolution owns its scope")
+        }
+        _ = await scheduler.run(other.job(otherJournal), automatic: true)
+        try check(try otherJournal.load()?.operations.isEmpty == true && other.fixture.transport.commits == 3,
+                  "A pending job can proceed after the reservation releases")
+    }
+
+    private static func resolutionAuthorizationFences() async throws {
+        for scenario in ["path", "foreground", "account", "denial", "request", "verification", "journal", "cancellation", "verified denial"] {
+            let sample = try await ReplayFixture()
+            defer { sample.cleanup() }
+            let journal = try blockedJournal(sample)
+            let entry = try require(journal.load(), "Discard authorization fixture")
+            let groups = await reviewGroups(sample, journal: journal.store)
+            let context = try require(groups.gameResolutionContext(for: sample.scope), "Verified scoring identity")
+            let access = try await sample.member.authorize()
+            let gate = RequestGate<GroupRosterAccess>()
+            let attempt = Task {
+                try await groups.resolveGameReview(entry, context: context, action: .discard,
+                    reads: discardReads(authorize: gate.read), isRequested: { true })
+            }
+            await gate.waitForRequest(1)
+            switch scenario {
+            case "path":
+                groups.updateDiscoveryPath(available: false)
+                groups.updateDiscoveryPath(available: true)
+            case "foreground":
+                groups.setGameSyncForeground(false)
+                groups.setGameSyncForeground(true)
+            case "account":
+                groups.prepareForAccountRefresh()
+                try check(groups.gameResolutionContext(for: sample.scope) == nil, "Unverified identity blocks resolution")
+            case "denial":
+                groups.invalidateReviewMembership(sample.scope)
+            case "request":
+                _ = groups.beginGameReviewRequest(sample.scope)
+            case "verification":
+                let sibling = GroupGameJournal.Scope(namespace: sample.scope.namespace,
+                    route: .init(group: reviewGroup(sample), gameID: UUID()))
+                let current = try require(groups.gameReviewContext(for: sibling), "Current group context")
+                let verification = groups.beginGameReviewRequest(sibling)
+                groups.recordGameReviewVerification(verification, scope: sibling, context: current)
+            case "journal":
+                let data = try journalContext(sample)
+                let row = try require(data.fetch(FetchDescriptor<GroupGameJournalRecord>()).first, "Journal being confirmed")
+                var newer = entry
+                let head = entry.operations[0].request
+                newer.operations[0].request = .init(id: head.id, groupID: head.groupID, gameID: head.gameID,
+                    expectedVersion: entry.confirmed.header.version, action: head.action)
+                row.payload = try JSONEncoder().encode(newer)
+                try data.save()
+                try check(try journal.load()?.editID == entry.editID, "Frozen evidence can change without rotating the editor ID")
+            case "cancellation":
+                attempt.cancel()
+            default: break
+            }
+            let before = try persistedJournalBytes(sample)
+            let sendsDenial = ["request", "verification", "verified denial"].contains(scenario)
+            gate.finish(0, with: sendsDenial ? .failure(GroupRosterError.accessLost) : .success(access))
+            switch await attempt.result {
+            case .failure(let error) where scenario == "cancellation" && error is CancellationError: break
+            case .failure(let error) where scenario == "verified denial" && (error as? GroupRosterError) == .accessLost: break
+            case .failure(let error) where (error as? GroupGameResolutionError) == .stale: break
+            default: throw ReviewFailure("Resolution context fence failed in \(scenario)")
+            }
+            try check(try persistedJournalBytes(sample) == before && !groups.gameSync.isRunning(sample.scope),
+                      "Rejected \(scenario) result preserves data and releases the reservation")
+            if ["request", "verification"].contains(scenario) {
+                try check(groups.containsGroup(reviewGroup(sample)), "Superseded denial must not revoke current membership")
+            }
+            if ["denial", "verified denial"].contains(scenario) {
+                let denied = try require(groups.gameReviewContext(for: sample.scope), "Denied review context")
+                try check(denied.membershipDenied && !groups.containsGroup(reviewGroup(sample)),
+                          "Current membership denial reaches centralized redaction")
+                try await expect(GroupGameResolutionError.stale, "A denied member cannot start discard") {
+                    let context = try require(groups.gameResolutionContext(for: sample.scope), "Denied resolution context")
+                    _ = try await groups.resolveGameReview(entry, context: context, action: .discard,
+                        reads: discardReads { throw ReviewFailure("Denied member reached verification") }, isRequested: { true })
+                }
+            }
+        }
+    }
+
+    private static func reconcileBlockedReceipts() async throws {
+        for scenario in ["missing", "malformed", "actor", "fingerprint", "revision", "reader", "network", "acknowledgment save", "stale receipt"] {
+            let sample = try await ReplayFixture()
+            defer { sample.cleanup() }
+            let journal = try sample.open()
+            let (request, blocked) = try frozenChangeSet(sample, journal: journal, withTail: true)
+            try await expect(GroupGameResolutionError.ineligible, "An uncertain frozen head blocks the whole discard") {
+                try journal.discard(blocked)
+            }
+            let recordID = sample.member.receiptID(for: request)
+            if !["missing", "reader", "network"].contains(scenario) {
+                _ = try await sample.member.perform(request)
+                let receipt = try require(sample.fixture.transport.records[recordID], "Test receipt")
+                switch scenario {
+                case "malformed": receipt.record["revision"] = nil
+                case "actor": receipt.record["actorKey"] = "different actor"
+                case "fingerprint": receipt.record["fingerprint"] = "different request"
+                case "revision": receipt.record["revision"] = 3
+                default: break
+                }
+            }
+            let groups = await reviewGroups(sample, journal: journal.store)
+            let role: GroupRosterAccess.Role = scenario == "reader" ? .reader : .editor
+            let games = sample.fixture.games(role, account: sample.scope.namespace.account)
+            let context = try require(groups.gameResolutionContext(for: sample.scope), "Receipt reconciliation context")
+            let before = sample.fixture.transport.commits
+            let beforeReads = sample.fixture.transport.receiptReads
+            let receiptGate = RequestGate<GroupGameReceipt?>()
+            let reads = GroupsModel.GameResolutionReads(authorize: games.authorize, receipt: { frozen in
+                try check(frozen == request, "Receipt lookup keeps the original frozen identity and payload")
+                if scenario == "network" { throw CKError(.networkFailure) }
+                if scenario == "stale receipt" { return try await receiptGate.read() }
+                return try await games.receipt(for: frozen)
+            }, load: { throw ReviewFailure("An unresolved receipt must not reach shared score readback") })
+            if scenario == "acknowledgment save" { sample.failNextSave = true }
+            let attempt = Task {
+                try await groups.resolveGameReview(blocked, context: context, action: .checkReceipt, reads: reads, isRequested: { true })
+            }
+            if scenario == "stale receipt" {
+                await receiptGate.waitForRequest(1)
+                let receipt = try require(try await sample.member.receipt(for: request), "Matching frozen receipt")
+                let acknowledged = try require(journal.acknowledge(receipt, reviewing: blocked), "Concurrent local acknowledgment")
+                try check(acknowledged.editID == blocked.editID, "Acknowledgment changes evidence without rotating the editor ID")
+                receiptGate.finish(0, with: .success(receipt))
+                try await expect(GroupGameResolutionError.stale, "Stale receipt cannot apply to a changed head") {
+                    _ = try await attempt.value
+                }
+                try check(try journal.load() == acknowledged, "A superseded receipt callback must keep the newer evidence")
+            } else {
+                if scenario == "network" {
+                    do {
+                        _ = try await attempt.value
+                        throw ReviewFailure("Network failure was treated as a verified receipt")
+                    } catch let error as CKError {
+                        try check(error.code == .networkFailure, "Inconclusive transport error remains separate from receipt absence")
+                    }
+                } else {
+                    let expected: GroupGameResolutionError = switch scenario {
+                    case "missing": .receiptMissing
+                    case "acknowledgment save": .persistence
+                    default: .receiptUnverified
+                    }
+                    try await expect(expected, "Preserve the blocked frozen request for \(scenario)") { _ = try await attempt.value }
+                }
+                try check(try sample.open().load() == blocked && GroupGameReviewInspection(entry: blocked).resolution == .checkReceipt,
+                          "Unverified receipt or failed acknowledgment preserves the original frozen request and tail")
+            }
+            try check(sample.fixture.transport.commits == before && !groups.gameSync.isRunning(sample.scope),
+                      "Receipt reconciliation never submits scoring and releases the reservation")
+            if scenario == "reader" {
+                try check(sample.fixture.transport.receiptReads == beforeReads, "Readers cannot look up frozen scoring receipts")
+            }
+        }
+    }
+
+    private static func reconcileReadback() async throws {
+        for scenario in ["matching tail", "newer tail", "newer final", "older", "conflicting scores", "read failure",
+                         "checkpoint save", "interrupted", "deleted"] {
+            let sample = try await ReplayFixture()
+            defer { sample.cleanup() }
+            let journal = try sample.open()
+            let withTail = scenario != "newer final"
+            let (request, blocked) = try frozenChangeSet(sample, journal: journal, withTail: withTail)
+            let committedReceipt = try await sample.member.perform(request)
+            let reviewed = scenario == "deleted"
+                ? try require(journal.acknowledge(committedReceipt, reviewing: blocked), "Acknowledge before deletion removes the receipt")
+                : blocked
+            let committed = try await sample.member.load(sample.gameID)
+            if ["newer tail", "newer final", "deleted"].contains(scenario) {
+                let action: GroupGameOperation.Action = scenario == "deleted" ? .delete :
+                    .reassignScorekeeper(participantKey: sample.fixture.scorekeeperKey("owner-participant"))
+                _ = try await sample.owner.perform(.init(id: UUID(), groupID: request.groupID, gameID: request.gameID,
+                                                        expectedVersion: committed.header.version, action: action))
+            }
+            let groups = await reviewGroups(sample, journal: journal.store)
+            let context = try require(groups.gameResolutionContext(for: sample.scope), "Readback context")
+            let gate = RequestGate<GroupGameSnapshot>()
+            let before = sample.fixture.transport.commits
+            let reads = GroupsModel.GameResolutionReads(authorize: sample.member.authorize, receipt: sample.member.receipt(for:), load: {
+                switch scenario {
+                case "older": return sample.base
+                case "conflicting scores": return .init(header: committed.header, rounds: sample.base.rounds)
+                case "interrupted": return try await gate.read()
+                case "read failure": throw CKError(.networkFailure)
+                case "checkpoint save": sample.failNextSave = true
+                default: break
+                }
+                return try await sample.member.load(sample.gameID)
+            })
+            let attempt = Task {
+                try await groups.resolveGameReview(reviewed, context: context, action: scenario == "deleted" ? .refreshSaved : .checkReceipt,
+                                                   reads: reads, isRequested: { true })
+            }
+            if scenario == "interrupted" {
+                await gate.waitForRequest(1)
+                try check(try sample.open().load()?.operations.first?.state == .synced(revision: committed.header.version.revision),
+                          "Acknowledgment is durable while authoritative readback is suspended")
+                attempt.cancel()
+                gate.finish(0, with: .success(committed))
+            }
+            let stored: GroupGameJournal.Entry
+            switch await attempt.result {
+            case .success(let result):
+                try check(["matching tail", "newer final"].contains(scenario), "Unexpected successful readback for \(scenario)")
+                stored = try require(result, "Successful reconciliation checkpoint")
+                let authoritative = try await sample.member.load(sample.gameID)
+                try check(try sample.open().load() == stored && stored.confirmed == authoritative &&
+                          stored.operations == Array(blocked.operations.dropFirst()) && stored.needsReview == withTail &&
+                          stored.lastSequence == blocked.lastSequence, "Checkpoint retains the entire blocked tail or resolves the final head")
+                if withTail {
+                    try check(try GroupGameReviewInspection(entry: stored).resolution == .discard, "A checkpointed tail can be reviewed for discard")
+                    try await expect(GroupGameResolutionError.stale, "Reconciliation requires a new confirmation for the tail") {
+                        try journal.discard(blocked)
+                    }
+                }
+            case .failure(let error):
+                let expected: GroupGameResolutionError? = switch scenario {
+                case "newer tail": .newerSharedScores
+                case "older", "conflicting scores": .refreshPending
+                case "checkpoint save": .persistence
+                default: nil
+                }
+                if let expected {
+                    try check((error as? GroupGameResolutionError) == expected, "Readback failure classification for \(scenario)")
+                } else {
+                    try check((scenario == "interrupted" && error is CancellationError) ||
+                              (scenario == "read failure" && (error as? CKError)?.code == .networkFailure) ||
+                              (scenario == "deleted" && (error as? GroupGameError) == .gameDeleted),
+                              "Readback failure classification for \(scenario)")
+                }
+                stored = try require(sample.open().load(), "Acknowledged head survived interrupted readback")
+                try check(try stored.operations.first?.state == .synced(revision: committed.header.version.revision) &&
+                          stored.operations.first?.request == request && stored.confirmed == blocked.confirmed &&
+                          Array(stored.operations.dropFirst()) == Array(blocked.operations.dropFirst()) &&
+                          GroupGameReviewInspection(entry: stored).resolution == .refreshSaved,
+                          "Preserve the confirmed base, durable acknowledgment, and entire blocked tail")
+            }
+            try check(sample.fixture.transport.commits == before && !groups.gameSync.isRunning(sample.scope),
+                      "Explicit readback does not submit or automatically reactivate the tail")
+            if scenario == "interrupted" || scenario == "checkpoint save" {
+                let reader = sample.fixture.games(.reader, account: sample.scope.namespace.account)
+                let refreshOnly = GroupsModel.GameResolutionReads(authorize: reader.authorize,
+                    receipt: { _ in throw ReviewFailure("An acknowledged save must not read its receipt again") },
+                    load: { try await reader.load(sample.gameID) })
+                let current = try require(groups.gameResolutionContext(for: sample.scope), "Refresh-only context")
+                let remaining = try await groups.resolveGameReview(stored, context: current, action: .refreshSaved,
+                                                                   reads: refreshOnly, isRequested: { true })
+                try check(remaining?.operations == Array(blocked.operations.dropFirst()) && remaining?.needsReview == true,
+                          "A reader can refresh a durable acknowledgment while retaining the blocked tail")
+            }
+        }
+    }
+
+    private static func frozenChangeSet(
+        _ sample: ReplayFixture, journal: GroupGameJournal.Game, withTail: Bool
+    ) throws -> (GroupGameOperation, GroupGameJournal.Entry) {
+        let first = reviewHand(sample, number: 1, points: 12)
+        let actions = withTail ? [first, reviewHand(sample, number: 2, points: 24)] : [first]
+        let pending = try sample.queue(actions, in: journal)
+        let head = try require(pending.operations.first, "Pending replay head")
+        let request = try journal.prepare(head.request.id, against: sample.base.header.version)
+        try check(try journal.load()?.editID == pending.editID && request.expectedVersion != nil,
+                  "Prepare durably freezes a head without rotating the editor ID")
+        return (request, try require(journal.flagForReview(), "Blocked frozen head"))
+    }
+
     private static func blockedJournal(_ sample: ReplayFixture) throws -> GroupGameJournal.Game {
         let local = try sample.open()
         _ = try sample.queue([reviewHand(sample, number: 1, points: 6)], in: local)
@@ -950,6 +1669,8 @@ extension GroupGameChecks {
     private final class RequestGate<Reply> {
         private var requests: [CheckedContinuation<Reply, Error>?] = []
         private var requestWaiter: CheckedContinuation<Void, Never>?
+
+        var count: Int { requests.count }
 
         func read() async throws -> Reply {
             try await withCheckedThrowingContinuation { continuation in

@@ -86,6 +86,18 @@ final class GroupsModel {
         let gameUnavailable: Bool
     }
 
+    struct GameResolutionContext: Equatable {
+        fileprivate let scope: GroupGameJournal.Scope
+        fileprivate let review: GameReviewContext
+        fileprivate let verification: UUID?
+    }
+
+    struct GameResolutionReads {
+        let authorize: () async throws -> GroupRosterAccess
+        let receipt: (GroupGameOperation) async throws -> GroupGameReceipt?
+        let load: () async throws -> GroupGameSnapshot
+    }
+
     struct SavedGameReviewItem: Identifiable {
         let scope: GroupGameJournal.Scope
         let allowsCachedDisplay: Bool
@@ -1075,6 +1087,141 @@ final class GroupsModel {
         guard gameReviewContext(for: scope) != nil else { return }
         unavailableReviewGames.insert(scope)
         clearGameReviewVerification(scope)
+    }
+
+    func gameResolutionContext(for scope: GroupGameJournal.Scope) -> GameResolutionContext? {
+        guard let review = gameReviewContext(for: scope) else { return nil }
+        return .init(scope: scope, review: review,
+                     verification: membershipRevision(scope.groupScope, namespace: scope.namespace).verification)
+    }
+
+    func unavailableGameDiscardEntry(
+        _ scope: GroupGameJournal.Scope, reads: GameResolutionReads?, isRequested: @escaping @MainActor () -> Bool
+    ) async throws -> GroupGameJournal.Entry? {
+        guard let context = gameResolutionContext(for: scope), context.review.gameUnavailable,
+              context.review.isForeground, context.review.hasNetwork, !context.review.membershipDenied,
+              !gameSync.isRunning(scope) else { return nil }
+        let journal = GroupGameJournal.Game(store: try openScoringJournal(), scope: scope)
+        guard let entry = try journal.load(), entry.hasWorkToReview,
+              try GroupGameReviewInspection(entry: entry).resolution == .discard else {
+            return nil
+        }
+        let reads = reads ?? gameResolutionReads(for: scope)
+        return try await withGameResolutionRequest(scope, context: context, isRequested: isRequested, checkJournal: {
+            guard try journal.load() == entry, !self.gameSync.isRunning(scope) else { throw GroupGameResolutionError.stale }
+        }) { requireCurrent in
+            _ = try await reads.authorize()
+            try requireCurrent()
+            return entry
+        }
+    }
+
+    func resolveGameReview(
+        _ reviewed: GroupGameJournal.Entry, context: GameResolutionContext,
+        action: GroupGameReviewInspection.Resolution, reads: GameResolutionReads? = nil,
+        isRequested: @escaping @MainActor () -> Bool
+    ) async throws -> GroupGameJournal.Entry? {
+        let scope = reviewed.scope
+        return try await gameSync.withResolution(scope) {
+            guard gameResolutionContext(for: scope) == context, isRequested(), !Task.isCancelled else {
+                throw GroupGameResolutionError.stale
+            }
+            guard action != .unavailable, try GroupGameReviewInspection(entry: reviewed).resolution == action,
+                  !context.review.gameUnavailable || action == .discard else { throw GroupGameResolutionError.ineligible }
+            let journal = GroupGameJournal.Game(store: try openScoringJournal(), scope: scope)
+            let reads = reads ?? gameResolutionReads(for: scope)
+            var expected = reviewed
+            return try await withGameResolutionRequest(scope, context: context, isRequested: isRequested, checkJournal: {
+                guard try journal.load() == expected else { throw GroupGameResolutionError.stale }
+            }) { requireCurrent in
+                let access = try await reads.authorize()
+                try requireCurrent()
+                if action == .discard {
+                    try persistGameResolution { try journal.discard(expected) }
+                    gameSync.didDiscard(scope)
+                    return nil
+                }
+                guard let head = expected.operations.first else { throw GroupGameResolutionError.ineligible }
+                if action == .checkReceipt {
+                    guard access.canAdd else { throw GroupGameResolutionError.receiptUnverified }
+                    let receipt: GroupGameReceipt?
+                    do {
+                        receipt = try await reads.receipt(head.request)
+                    } catch GroupGameError.invalidRecord {
+                        throw GroupGameResolutionError.receiptUnverified
+                    } catch GroupGameError.reusedOperation {
+                        throw GroupGameResolutionError.receiptUnverified
+                    } catch GroupRosterError.notAuthorized {
+                        throw GroupGameResolutionError.receiptUnverified
+                    }
+                    try requireCurrent()
+                    guard let receipt else { throw GroupGameResolutionError.receiptMissing }
+                    guard let acknowledged = try persistGameResolution({ try journal.acknowledge(receipt, reviewing: expected) }) else {
+                        throw GroupGameResolutionError.ineligible
+                    }
+                    expected = acknowledged
+                    gameSync.journalChanged()
+                }
+                let live = try await GroupGameReviewModel.readAuthorized(load: reads.load, authorize: reads.authorize)
+                try requireCurrent()
+                let saved = try persistGameResolution {
+                    try journal.checkpoint(live.game, access: live.access, operationID: head.request.id, reviewing: expected)
+                }
+                gameSync.journalChanged()
+                return saved
+            }
+        }
+    }
+
+    private func gameResolutionReads(for scope: GroupGameJournal.Scope) -> GameResolutionReads {
+        let group = GroupSummary(id: scope.groupID, zoneOwner: scope.zoneOwner, name: "", isOwner: scope.isOwner)
+        let games = repository.games(for: group, account: scope.namespace.account)
+        return .init(authorize: games.authorize, receipt: games.receipt(for:), load: { try await games.load(scope.gameID) })
+    }
+
+    private func withGameResolutionRequest<Result>(
+        _ scope: GroupGameJournal.Scope, context: GameResolutionContext, isRequested: @escaping @MainActor () -> Bool,
+        checkJournal: @escaping @MainActor () throws -> Void, work: (@MainActor () throws -> Void) async throws -> Result
+    ) async throws -> Result {
+        guard gameResolutionContext(for: scope) == context, context.review.isForeground, context.review.hasNetwork,
+              !context.review.membershipDenied, isRequested(), !Task.isCancelled else {
+            throw GroupGameResolutionError.stale
+        }
+        let request = beginGameReviewRequest(scope)
+        defer { if reviewRequests[scope]?.id == request { reviewRequests.removeValue(forKey: scope) } }
+        func requireCurrent() throws {
+            try Task.checkCancellation()
+            guard isRequested(), isCurrentGameReviewRequest(request, scope: scope, context: context.review) else {
+                throw GroupGameResolutionError.stale
+            }
+            try checkJournal()
+        }
+        try requireCurrent()
+        do {
+            return try await work(requireCurrent)
+        } catch {
+            try requireCurrent()
+            switch error {
+            case GroupRosterError.accessLost:
+                invalidateReviewMembership(scope, reason: "Score resolution confirmed access lost")
+            case GroupGameError.gameDeleted, GroupGameError.gameNotFound:
+                noteGameUnavailableForReview(scope)
+            case GroupRepositoryError.accountChanged, GroupRepositoryError.unavailable:
+                invalidateAccount(cause: .reviewAccountInvalidation)
+            case GroupRepositoryError.accountTemporarilyUnavailable:
+                prepareForAccountRefresh(cause: .reviewAccountUnavailable)
+            default: break
+            }
+            throw error
+        }
+    }
+
+    private func persistGameResolution<Result>(_ save: () throws -> Result) throws -> Result {
+        do { return try save() }
+        catch let error as GroupGameResolutionError { throw error }
+        catch GroupGameJournalError.readbackPending { throw GroupGameResolutionError.refreshPending }
+        catch GroupGameError.staleGame { throw GroupGameResolutionError.refreshPending }
+        catch { throw GroupGameResolutionError.persistence }
     }
 
     private func isReviewMembershipDenied(_ namespace: GroupGameJournal.Namespace, group: GroupSummary.Scope) -> Bool {

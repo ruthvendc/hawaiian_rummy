@@ -48,6 +48,20 @@ final class GroupGameSyncCoordinator {
 
     func isRunning(_ scope: GroupGameJournal.Scope) -> Bool { active[scope] != nil }
 
+    func withResolution<Result>(
+        _ scope: GroupGameJournal.Scope, action: () async throws -> Result
+    ) async throws -> Result {
+        guard !isRunning(scope) else { throw GroupGameResolutionError.busy }
+        active[scope] = "Checking local changes"
+        defer { active[scope] = nil }
+        return try await action()
+    }
+
+    func didDiscard(_ scope: GroupGameJournal.Scope) {
+        backoff[scope] = nil
+        journalChanged()
+    }
+
     func status(for entry: GroupGameJournal.Entry) -> String {
         if entry.needsReview { return entry.syncStatus }
         if let progress = active[entry.scope], !entry.operations.isEmpty { return progress }

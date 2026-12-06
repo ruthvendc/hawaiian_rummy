@@ -304,8 +304,8 @@ struct GroupGameStore {
     private func decodeHeader(_ entry: GroupStoredRecord, game: UUID) throws -> GroupGameHeader {
         let record = entry.record
         guard isRecord(entry, type: GroupRecordTypes.game, id: gameID(game), parent: root),
-              let creator = record["creatorKey"] as? String, isDigest(creator),
-              let scorekeeper = record["scorekeeperKey"] as? String, isDigest(scorekeeper),
+              let creator = record["creatorKey"] as? String, Self.isDigest(creator),
+              let scorekeeper = record["scorekeeperKey"] as? String, Self.isDigest(scorekeeper),
               let revision = record["revision"] as? Int, revision > 0,
               let roundCount = record["roundCount"] as? Int, (1...revision).contains(roundCount),
               let tag = entry.changeTag else { throw GroupGameError.invalidRecord }
@@ -410,7 +410,7 @@ struct GroupGameStore {
         return value
     }
 
-    private func isDigest(_ key: String) -> Bool {
+    static func isDigest(_ key: String) -> Bool {
         key.utf8.count == 64 && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 }

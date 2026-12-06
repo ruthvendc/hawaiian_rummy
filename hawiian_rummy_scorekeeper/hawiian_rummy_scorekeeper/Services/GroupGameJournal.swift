@@ -59,7 +59,7 @@ final class GroupGameJournal {
         var id: Self { self }
     }
 
-    struct Operation: Codable {
+    struct Operation: Codable, Equatable {
         enum State: Codable, Equatable {
             case pendingSync, pendingConfirmation, synced(revision: Int), needsReview
         }
@@ -70,9 +70,14 @@ final class GroupGameJournal {
         let createdAt: Date
         var state: State
         var committedVersion: GroupGameVersion?
+
+        var isLocalOnly: Bool {
+            (state == .pendingSync || state == .needsReview) &&
+                request.expectedVersion == nil && committedVersion == nil
+        }
     }
 
-    struct Entry: Codable {
+    struct Entry: Codable, Equatable {
         let scope: Scope
         var formatVersion = 1
         var confirmed: GroupGameSnapshot
@@ -126,6 +131,11 @@ final class GroupGameJournal {
     }
 
     struct Game {
+        struct RefreshContext: Equatable {
+            fileprivate let scope: Scope
+            fileprivate let editID: UUID?
+        }
+
         let store: GroupGameJournal
         let scope: Scope
 
@@ -133,13 +143,22 @@ final class GroupGameJournal {
             try store.load(scope)
         }
 
-        func recordConfirmed(_ snapshot: GroupGameSnapshot, access: GroupRosterAccess) throws -> Entry? {
+        func refreshContext() throws -> RefreshContext {
+            .init(scope: scope, editID: try load()?.editID)
+        }
+
+        func recordConfirmed(
+            _ snapshot: GroupGameSnapshot, access: GroupRosterAccess, refreshing context: RefreshContext? = nil
+        ) throws -> Entry? {
             guard snapshot.header.id == scope.gameID, snapshot.header.groupID == scope.groupID else {
                 throw GroupGameJournalError.invalidEntry
             }
             let assigned = access.canAdd && access.isScorekeeper(snapshot.header.scorekeeperKey)
             let eligible = snapshot.header.status == .inProgress && assigned
             return try store.update(scope) { previous in
+                if let context, context != RefreshContext(scope: scope, editID: previous?.editID) {
+                    throw GroupGameJournalError.staleEditor
+                }
                 guard var entry = previous else {
                     return eligible ? Entry(scope: scope, confirmed: snapshot, access: access, isEligible: true) : nil
                 }
@@ -191,24 +210,62 @@ final class GroupGameJournal {
             return saved
         }
 
-        func acknowledge(_ receipt: GroupGameReceipt) throws -> Entry? {
+        func discard(_ reviewed: Entry) throws {
+            _ = try store.update(scope) { previous in
+                guard var entry = previous, entry == reviewed else { throw GroupGameResolutionError.stale }
+                guard try GroupGameReviewInspection(entry: entry).resolution == .discard else {
+                    throw GroupGameResolutionError.ineligible
+                }
+                entry.operations.removeAll()
+                entry.replayBlocked = nil
+                entry.retryNotBefore = nil
+                entry.isEligible = false
+                return entry
+            }
+        }
+
+        func acknowledge(_ receipt: GroupGameReceipt, reviewing reviewed: Entry? = nil) throws -> Entry? {
             try store.update(scope, changesScorecard: false) { previous in
-                guard var entry = previous, let head = entry.operations.first, head.request.id == receipt.operationID,
-                      receipt.gameID == scope.gameID, head.state == .pendingConfirmation,
+                guard var entry = previous, let head = entry.operations.first else {
+                    throw GroupGameJournalError.staleEditor
+                }
+                if let reviewed {
+                    guard entry == reviewed else { throw GroupGameResolutionError.stale }
+                    guard try GroupGameReviewInspection(entry: entry).resolution == .checkReceipt else {
+                        throw GroupGameResolutionError.ineligible
+                    }
+                    entry.replayBlocked = true
+                } else {
+                    guard head.state == .pendingConfirmation else { throw GroupGameJournalError.staleEditor }
+                }
+                guard head.request.id == receipt.operationID, receipt.gameID == scope.gameID,
                       let version = head.request.expectedVersion, receipt.revision > version.revision,
-                      receipt.revision - version.revision == 1 else { throw GroupGameJournalError.staleEditor }
+                      receipt.revision - version.revision == 1,
+                      receipt.committedVersion.map({ $0.revision == receipt.revision && !$0.changeTag.isEmpty }) != false else {
+                    throw GroupGameJournalError.staleEditor
+                }
                 entry.operations[0].state = .synced(revision: receipt.revision)
                 entry.operations[0].committedVersion = receipt.committedVersion
                 return entry
             }
         }
 
-        func checkpoint(_ snapshot: GroupGameSnapshot, access: GroupRosterAccess, operationID: UUID) throws -> Entry? {
+        func checkpoint(
+            _ snapshot: GroupGameSnapshot, access: GroupRosterAccess, operationID: UUID, reviewing reviewed: Entry? = nil
+        ) throws -> Entry? {
             try store.update(scope) { previous in
-                guard var entry = previous, !entry.needsReview, let head = entry.operations.first,
+                guard var entry = previous, let head = entry.operations.first,
                       head.request.id == operationID, case .synced(let revision) = head.state,
                       snapshot.header.id == scope.gameID, snapshot.header.groupID == scope.groupID else {
                     throw GroupGameJournalError.staleEditor
+                }
+                if let reviewed {
+                    guard entry == reviewed else { throw GroupGameResolutionError.stale }
+                    guard try GroupGameReviewInspection(entry: entry).resolution == .refreshSaved else {
+                        throw GroupGameResolutionError.ineligible
+                    }
+                } else {
+                    guard !entry.needsReview else { throw GroupGameJournalError.staleEditor }
                 }
                 let version = snapshot.header.version
                 guard version.revision >= revision else { throw GroupGameJournalError.readbackPending }
@@ -225,6 +282,7 @@ final class GroupGameJournal {
                         throw GroupGameError.staleGame
                     }
                 } else if entry.operations.count > 1 {
+                    if reviewed != nil { throw GroupGameResolutionError.newerSharedScores }
                     entry.flagUnsentOperations()
                     entry.isEligible = eligible
                     return entry
@@ -234,6 +292,7 @@ final class GroupGameJournal {
                 entry.access = access
                 entry.isEligible = eligible
                 entry.retryNotBefore = nil
+                if reviewed != nil { entry.replayBlocked = entry.operations.isEmpty ? nil : true }
                 if !eligible { entry.flagUnsentOperations() }
                 return entry
             }

@@ -174,7 +174,7 @@ struct GroupGameSelection {
 }
 
 // Keep the entire command, including its original version and ID, for retries.
-struct GroupGameOperation: Codable {
+struct GroupGameOperation: Codable, Equatable {
     enum Action: Codable, Equatable {
         case create(playerIDs: [UUID])
         case saveHand(round: Int, hand: GroupGameHand)

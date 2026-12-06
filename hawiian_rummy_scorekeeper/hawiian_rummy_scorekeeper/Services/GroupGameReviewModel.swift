@@ -2,7 +2,15 @@
 import Foundation
 import Observation
 
+enum GroupGameResolutionError: Error, Equatable {
+    case busy, stale, ineligible, receiptMissing, receiptUnverified, refreshPending, newerSharedScores, persistence
+}
+
 struct GroupGameReviewInspection {
+    enum Resolution {
+        case discard, checkReceipt, refreshSaved, unavailable
+    }
+
     struct Operation: Identifiable {
         enum Status: String {
             case localOnly = "Local only"
@@ -29,6 +37,7 @@ struct GroupGameReviewInspection {
     let operations: [Operation]
     let wasScorekeeper: Bool
     let hadWriteAccess: Bool
+    let resolution: Resolution
 
     init(entry: GroupGameJournal.Entry) throws {
         let base = entry.confirmed
@@ -114,20 +123,33 @@ struct GroupGameReviewInspection {
             let status = Self.status(for: stored, isHead: index == 0, base: base.header.version)
             return Operation(id: command.id, title: title, status: status, scores: scores, explanation: explanation)
         }
+        let hasValidBoundary = entry.operations.last?.sequence == entry.lastSequence &&
+            zip(entry.operations, entry.operations.dropFirst()).allSatisfy { $0.sequence == $1.sequence - 1 }
+        // Every retained action must still have its original dependencies on the confirmed scorecard.
+        if preceding == nil || !hasValidBoundary || base.header.roundCount > base.header.version.revision ||
+            !GroupGameStore.isDigest(base.header.creatorKey) || !GroupGameStore.isDigest(base.header.scorekeeperKey) ||
+            operations.dropFirst().contains(where: { $0.status != .localOnly }) {
+            resolution = .unavailable
+        } else {
+            resolution = switch operations.first?.status {
+            case .localOnly: .discard
+            case .awaitingConfirmation: .checkReceipt
+            case .refreshPending: .refreshSaved
+            case .unknown, nil: .unavailable
+            }
+        }
     }
 
     private static func status(
         for operation: GroupGameJournal.Operation, isHead: Bool, base: GroupGameVersion
     ) -> Operation.Status {
         let prepared = isHead && operation.request.expectedVersion == base
-        let unsent = operation.request.expectedVersion == nil && operation.committedVersion == nil
+        if operation.isLocalOnly { return .localOnly }
         switch operation.state {
         case .pendingSync:
-            return unsent ? .localOnly : .unknown
-        case .needsReview where unsent:
-            return .localOnly
+            return .unknown
         case .pendingConfirmation, .needsReview:
-            return prepared && operation.committedVersion == nil ? .awaitingConfirmation : .unknown
+            return prepared && base.revision < Int.max && operation.committedVersion == nil ? .awaitingConfirmation : .unknown
         case .synced(let revision):
             guard prepared, base.revision < Int.max, revision == base.revision + 1,
                   operation.committedVersion.map({ $0.revision == revision && !$0.changeTag.isEmpty }) != false else {
@@ -151,6 +173,19 @@ final class GroupGameReviewModel {
     enum State {
         case checking, identityUnavailable, connectionRequired, accessUnverified, accessLost, gameUnavailable, journalUnavailable
         case ready(inspection: GroupGameReviewInspection, shared: Shared, currentCondition: String?)
+        case resolved(String)
+    }
+
+    struct DiscardConfirmation {
+        fileprivate let entry: GroupGameJournal.Entry
+        fileprivate let context: GroupsModel.GameResolutionContext
+        fileprivate let reviewRequest: UUID
+        let changeCount: Int?
+    }
+
+    enum ResolutionOffer {
+        case hidden, busy, unavailable(String)
+        case discard(DiscardConfirmation), checkReceipt, refreshSaved
     }
 
     private enum Source {
@@ -162,27 +197,141 @@ final class GroupGameReviewModel {
     let scope: GroupGameJournal.Scope
     private let groups: GroupsModel
     private let readShared: SharedRead
+    private let resolutionReads: GroupsModel.GameResolutionReads?
     private var request = UUID()
     private var loadedContext: GroupsModel.GameReviewContext?
     private var source: Source?
     private var loadedState: State = .checking
+    private var reviewedEntry: GroupGameJournal.Entry?
+    private var checkedUnavailableScope = false
+    private var resolutionRequest: UUID?
+    private var resolved: (session: UUID, message: String)?
+    private(set) var resolutionMessage: String?
 
-    init(scope: GroupGameJournal.Scope, groups: GroupsModel, readShared: SharedRead? = nil) {
+    init(scope: GroupGameJournal.Scope, groups: GroupsModel, readShared: SharedRead? = nil,
+         resolutionReads: GroupsModel.GameResolutionReads? = nil) {
         self.scope = scope
         self.groups = groups
         self.readShared = readShared ?? { try await groups.readSharedGameForReview(scope) }
+        self.resolutionReads = resolutionReads
     }
 
     var context: GroupsModel.GameReviewContext? { groups.gameReviewContext(for: scope) }
     var journalChangeID: UUID { groups.gameSync.changeID }
+    var isScopeRunning: Bool { groups.gameSync.isRunning(scope) }
+    var hasResolved: Bool { resolved != nil }
 
     var state: State {
         guard let context else { return .identityUnavailable }
         if context.membershipDenied { return .accessLost }
+        if context.isForeground, let resolved, resolved.session == context.session { return .resolved(resolved.message) }
         if context.gameUnavailable { return .gameUnavailable }
         guard context.isForeground, context == loadedContext else { return .checking }
         if case .ready = loadedState, !groups.isGameReviewVerified(scope) { return .connectionRequired }
         return loadedState
+    }
+
+    var resolutionOffer: ResolutionOffer {
+        guard let context, context.isForeground, !context.membershipDenied else { return .hidden }
+        switch state {
+        case .ready, .gameUnavailable: break
+        default: return .hidden
+        }
+        guard context.hasNetwork else { return .unavailable("Connect to the internet to resolve local changes.") }
+        if resolutionRequest != nil || isScopeRunning { return .busy }
+        guard context == loadedContext, let entry = reviewedEntry,
+              let operationContext = groups.gameResolutionContext(for: scope) else {
+            if context.gameUnavailable, checkedUnavailableScope {
+                return .unavailable("There are no eligible local changes to discard.")
+            }
+            return .unavailable("Verify group access to resolve local changes.")
+        }
+        if context.gameUnavailable {
+            return .discard(.init(entry: entry, context: operationContext, reviewRequest: request, changeCount: nil))
+        }
+        guard case .current(_, let access, _) = source,
+              case .ready(let inspection, _, _) = state else {
+            return .unavailable("Refresh to verify group access before resolving local changes.")
+        }
+        return switch inspection.resolution {
+        case .discard:
+            .discard(.init(entry: entry, context: operationContext, reviewRequest: request, changeCount: inspection.operations.count))
+        case .checkReceipt where access.canAdd: .checkReceipt
+        case .checkReceipt: .unavailable("Your current group access doesn’t allow checking this save.")
+        case .refreshSaved: .refreshSaved
+        case .unavailable: .unavailable("The retained changes couldn’t be verified for resolution.")
+        }
+    }
+
+    func discard(_ confirmation: DiscardConfirmation) async {
+        guard confirmation.reviewRequest == request else {
+            resolutionMessage = Self.message(for: GroupGameResolutionError.stale, action: .discard)
+            return
+        }
+        await resolve(.discard, entry: confirmation.entry, operationContext: confirmation.context)
+    }
+
+    func reconcile() async {
+        guard let entry = reviewedEntry, let operationContext = groups.gameResolutionContext(for: scope) else { return }
+        switch resolutionOffer {
+        case .checkReceipt: await resolve(.checkReceipt, entry: entry, operationContext: operationContext)
+        case .refreshSaved: await resolve(.refreshSaved, entry: entry, operationContext: operationContext)
+        default: break
+        }
+    }
+
+    private func resolve(
+        _ action: GroupGameReviewInspection.Resolution, entry: GroupGameJournal.Entry,
+        operationContext: GroupsModel.GameResolutionContext
+    ) async {
+        guard resolutionRequest == nil else { return }
+        let id = UUID()
+        let session = context?.session
+        resolutionRequest = id
+        resolutionMessage = nil
+        do {
+            let remaining = try await groups.resolveGameReview(
+                entry, context: operationContext, action: action, reads: resolutionReads, isRequested: { self.resolutionRequest == id }
+            )
+            guard resolutionRequest == id else { return }
+            resolutionRequest = nil
+            if let session, remaining?.hasWorkToReview != true {
+                reviewedEntry = nil
+                resolved = (session, action == .discard ? "Local changes discarded." : "Shared scores confirmed.")
+            } else {
+                await refresh()
+                if self.context?.session == session {
+                    resolutionMessage = "Shared scores confirmed. Review the remaining local changes."
+                }
+            }
+        } catch {
+            guard resolutionRequest == id else { return }
+            resolutionRequest = nil
+            if context != loadedContext || context?.gameUnavailable == true {
+                await refresh()
+            } else {
+                journalDidChange()
+            }
+            guard context?.session == session, !(error is CancellationError) else { return }
+            resolutionMessage = Self.message(for: error, action: action)
+        }
+    }
+
+    private static func message(for error: Error, action: GroupGameReviewInspection.Resolution) -> String {
+        switch error {
+        case GroupGameResolutionError.busy: "Synchronization is currently in progress."
+        case GroupGameResolutionError.stale: "The local changes or your session changed. Review them again before continuing."
+        case GroupGameResolutionError.receiptMissing: "The save is still awaiting confirmation. The local changes are still on this device."
+        case GroupGameResolutionError.receiptUnverified: "The save couldn’t be verified. The local changes are still on this device."
+        case GroupGameResolutionError.refreshPending: "iCloud confirmed the save. The shared scores couldn’t be refreshed yet."
+        case GroupGameResolutionError.newerSharedScores:
+            "The shared scores changed after this save. The remaining local changes still need review."
+        case GroupGameResolutionError.persistence: "Couldn’t save the update on this device. Your remaining changes are still here."
+        case GroupGameResolutionError.ineligible: "The retained changes couldn’t be verified for resolution."
+        default:
+            action == .discard ? "Couldn’t verify access to discard these changes. Try again."
+                : "Couldn’t check the save. Your remaining changes are still on this device."
+        }
     }
 
     func refreshIfNeeded() async {
@@ -190,13 +339,35 @@ final class GroupGameReviewModel {
     }
 
     func refresh() async {
+        guard resolutionRequest == nil else { return }
+        if let resolved, resolved.session == context?.session { return }
         let id = UUID()
         request = id
         loadedContext = nil
         source = nil
+        reviewedEntry = nil
+        checkedUnavailableScope = false
+        resolutionMessage = nil
         loadedState = .checking
-        guard let context, context.isForeground, !context.membershipDenied, !context.gameUnavailable else { return }
+        guard let context, context.isForeground, !context.membershipDenied else { return }
         loadedContext = context
+        if context.gameUnavailable {
+            guard context.hasNetwork, !isScopeRunning else { return }
+            do {
+                let entry = try await groups.unavailableGameDiscardEntry(
+                    scope, reads: resolutionReads, isRequested: { self.request == id }
+                )
+                if request == id, self.context == context {
+                    reviewedEntry = entry
+                    checkedUnavailableScope = true
+                }
+            } catch {
+                if request == id, self.context == context {
+                    resolutionMessage = "Couldn’t verify access to discard these changes."
+                }
+            }
+            return
+        }
         guard readLocal() != nil else { return }
         guard context.hasNetwork else {
             source = .cached
@@ -258,6 +429,7 @@ final class GroupGameReviewModel {
     }
 
     private func present(entry: GroupGameJournal.Entry, inspection: GroupGameReviewInspection, context: GroupsModel.GameReviewContext) {
+        reviewedEntry = nil
         guard let source else { return }
         guard groups.isGameReviewVerified(scope) else {
             if case .unavailable = source { loadedState = .accessUnverified }
@@ -266,6 +438,7 @@ final class GroupGameReviewModel {
         }
         switch source {
         case .current(let game, let access, let date):
+            reviewedEntry = entry
             loadedState = .ready(inspection: inspection, shared: .current(game, readAt: date),
                                  currentCondition: Self.currentCondition(game, access: access, inspection: inspection))
         case .cached where context.hasCachedGroup && entry.isEligible:
@@ -277,16 +450,28 @@ final class GroupGameReviewModel {
     }
 
     func close() {
+        cancelResolution()
         request = UUID()
         loadedContext = nil
         source = nil
+        reviewedEntry = nil
+        checkedUnavailableScope = false
+        resolutionMessage = nil
+        resolved = nil
         loadedState = .checking
     }
 
+    func cancelResolution() { resolutionRequest = nil }
+
     private func readLocal() -> (GroupGameJournal.Entry, GroupGameReviewInspection)? {
+        reviewedEntry = nil
         do {
-            if let entry = try groups.loadGameReviewEntry(scope), entry.hasWorkToReview {
-                return (entry, try GroupGameReviewInspection(entry: entry))
+            if let entry = try groups.loadGameReviewEntry(scope) {
+                if entry.hasWorkToReview { return (entry, try GroupGameReviewInspection(entry: entry)) }
+                if entry.operations.isEmpty {
+                    loadedState = .resolved("There are no local changes to review.")
+                    return nil
+                }
             }
         } catch {
             // The journal bytes are kept for any future recovery.

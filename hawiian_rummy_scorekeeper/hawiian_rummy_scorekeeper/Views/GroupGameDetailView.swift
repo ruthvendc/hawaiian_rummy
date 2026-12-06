@@ -8,11 +8,16 @@ struct GroupGameDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var hasPath: Bool?
     @State private var scoring: GroupGameScoring
-    @State private var reviewing: GroupGameJournal.Scope?
+    @State private var reviewing: ReviewPresentation?
     @State private var showingScoreEntry = false
     @State private var reassigning: GroupGameHeader?
     @State private var confirmation: Confirmation?
     @State private var confirming = false
+
+    private struct ReviewPresentation: Identifiable {
+        let review: GroupGameReviewModel
+        var id: GroupGameJournal.Scope { review.scope }
+    }
 
     init(route: GroupGameRoute, model: GroupsModel) {
         self.route = route
@@ -83,15 +88,9 @@ struct GroupGameDetailView: View {
         }) {
             GroupGameScoreEntryView(scoring: scoring)
         }
-        .sheet(item: $reviewing) { scope in
+        .sheet(item: $reviewing) { presentation in
             NavigationStack {
-                Group {
-                    if let review = scoring.conflictReview, review.scope == scope {
-                        GroupGameReviewView(review: review)
-                    } else {
-                        GroupGameReviewView(scope: scope, groups: model)
-                    }
-                }
+                GroupGameReviewView(review: presentation.review)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) { Button("Done") { reviewing = nil } }
                 }
@@ -170,8 +169,10 @@ struct GroupGameDetailView: View {
 
     @ViewBuilder private var conflictContent: some View {
         Section("Needs review") {
-            if let scope = scoring.conflictReview?.scope, model.gameReviewContext(for: scope) != nil {
-                Button("Review Local Scores", systemImage: "list.bullet.clipboard") { reviewing = scope }
+            if let review = scoring.conflictReview, model.gameReviewContext(for: review.scope) != nil {
+                Button("Review Local Scores", systemImage: "list.bullet.clipboard") {
+                    reviewing = ReviewPresentation(review: review)
+                }
             }
         }
         switch scoring.conflictReview?.state {
@@ -189,6 +190,8 @@ struct GroupGameDetailView: View {
             Text("Verify your iCloud account to view local scores.")
         case .journalUnavailable:
             Text("Local score details couldn’t be opened.")
+        case .resolved(let message):
+            Label(message, systemImage: "checkmark.circle")
         case .checking, nil:
             ProgressView("Checking access…")
         }

@@ -38,6 +38,7 @@ final class GroupGameScoring {
     private let loadCandidates: () async throws -> [GroupGameScorekeeperCandidate]
     private let hasGroup: () -> Bool
     private let gameIsUnavailable: () -> Bool
+    private let noteGameUnavailable: () -> Void
     private let journal: () throws -> GroupGameJournal.Game
     private let coordinator: GroupGameSyncCoordinator
     private let makeSyncJob: (GroupGameJournal.Game) -> GroupGameSyncCoordinator.Job
@@ -51,11 +52,15 @@ final class GroupGameScoring {
     private var accessLost = false
     private var isFresh = false
     private var connectionGeneration = UUID()
+    @ObservationIgnored private var needsPostResolutionRead = false
+    @ObservationIgnored private var postResolutionReadScheduled = false
 
     private(set) var detail: Detail?
     private(set) var draft: Draft?
     private(set) var isRefreshing = false
-    private(set) var isSubmitting = false
+    private(set) var isSubmitting = false {
+        didSet { if !isSubmitting { schedulePostResolutionRead() } }
+    }
     private(set) var loadIssue: String?
     private(set) var changeIssue: String?
     private(set) var isDeleted = false
@@ -85,6 +90,7 @@ final class GroupGameScoring {
         requestSync: @escaping () -> Void = {},
         loadCandidates: @escaping () async throws -> [GroupGameScorekeeperCandidate] = { [] },
         gameIsUnavailable: @escaping () -> Bool = { false },
+        noteGameUnavailable: @escaping () -> Void = {},
         makeConflictReview: ((GroupGameJournal.Scope) -> GroupGameReviewModel)? = nil
     ) {
         self.hasGroup = hasGroup
@@ -101,6 +107,7 @@ final class GroupGameScoring {
         self.requestSync = requestSync
         self.loadCandidates = loadCandidates
         self.gameIsUnavailable = gameIsUnavailable
+        self.noteGameUnavailable = noteGameUnavailable
         self.makeConflictReview = makeConflictReview
     }
 
@@ -114,7 +121,7 @@ final class GroupGameScoring {
         }
         self.init(hasGroup: hasGroup, load: {
             guard hasGroup() else { throw GroupRepositoryError.accountChanged }
-            return try await groups.withSharedGroup(group, session: groups.accountGeneration, gameID: route.gameID) { repository, account in
+            return try await groups.withSharedGroup(group, session: groups.accountGeneration) { repository, account in
                 let (game, access) = try await repository.games(for: group, account: account).loadWithAccess(route.gameID)
                 let key = game.header.scorekeeperKey
                 let name = access.isScorekeeper(key) ? "You" : try await repository.gameScorekeeperNames(for: group, account: account)[key]
@@ -137,6 +144,8 @@ final class GroupGameScoring {
             }
         }, gameIsUnavailable: {
             reviewScope().flatMap { groups.gameReviewContext(for: $0)?.gameUnavailable } == true
+        }, noteGameUnavailable: {
+            if let scope = reviewScope() { groups.noteGameUnavailableForReview(scope) }
         }, makeConflictReview: {
             GroupGameReviewModel(scope: $0, groups: groups)
         })
@@ -151,7 +160,8 @@ final class GroupGameScoring {
     }
     var isBusy: Bool { isRefreshing || isSubmitting }
     var canScore: Bool {
-        canShowGame && !isBusy && ownerPending == nil && showsLocalScorecard && detail?.canScore == true && saved?.needsReview == false
+        canShowGame && !isBusy && ownerPending == nil && showsLocalScorecard && detail?.canScore == true &&
+            saved?.isEligible == true && saved?.needsReview == false
     }
     var canStartChange: Bool { canScore && draft == nil }
     var editVersion: EditVersion? {
@@ -214,6 +224,7 @@ final class GroupGameScoring {
         guard canView else { return }
         restoreJournal(conflictsOnly: isBusy)
         conflictReview?.journalDidChange()
+        schedulePostResolutionRead()
     }
 
     func discardInaccessibleGame() {
@@ -228,6 +239,7 @@ final class GroupGameScoring {
         classifiedJournalChange = nil
         conflictReview?.close()
         conflictReview = nil
+        needsPostResolutionRead = false
         showsLocalScorecard = false
         showsPreviouslyConfirmedScores = false
         ownerPending = nil
@@ -413,19 +425,26 @@ final class GroupGameScoring {
         do {
             let entry = try journal().load()
             classifiedJournalChange = coordinator.changeID
-            if conflictsOnly, entry?.needsReview != true { return }
+            let wasReviewing = saved?.hasWorkToReview == true
+            if conflictsOnly, entry?.needsReview != true, !wasReviewing { return }
+            if let entry, entry.operations.isEmpty, !entry.needsReview {
+                if wasReviewing { needsPostResolutionRead = true }
+            } else {
+                needsPostResolutionRead = false
+            }
             saved = entry
             journalReadFailed = false
             journalWasRead = true
             if let entry, entry.hasWorkToReview, let makeConflictReview {
-                if conflictReview?.scope != entry.scope { conflictReview = makeConflictReview(entry.scope) }
+                if conflictReview?.scope != entry.scope || conflictReview?.hasResolved == true {
+                    conflictReview = makeConflictReview(entry.scope)
+                }
                 detail = nil
                 showsLocalScorecard = false
                 showsPreviouslyConfirmedScores = false
                 isFresh = false
                 return
             }
-            conflictReview?.close()
             conflictReview = nil
             if let saved, saved.needsReview {
                 if showsLocalScorecard || !hasLiveSnapshot {
@@ -438,8 +457,8 @@ final class GroupGameScoring {
                 return
             }
             showsPreviouslyConfirmedScores = false
-            if let saved, saved.canResume || (saved.operations.isEmpty &&
-                (showsLocalScorecard || (detail != nil && saved.confirmed.header.status == .completed))) {
+            if let saved, saved.canResume || (saved.operations.isEmpty && saved.confirmed.header.status == .completed &&
+                (showsLocalScorecard || detail != nil)) {
                 let version = saved.confirmed.header.version
                 let displayed = detail?.game.header.version
                 if !hasLiveSnapshot || version == displayed || version.revision > (displayed?.revision ?? 0) {
@@ -453,6 +472,7 @@ final class GroupGameScoring {
                 showsLocalScorecard = false
             }
         } catch {
+            needsPostResolutionRead = false
             journalReadFailed = true
             journalWasRead = false
             classifiedJournalChange = nil
@@ -473,36 +493,52 @@ final class GroupGameScoring {
         isDeleted = false
     }
 
+    private func schedulePostResolutionRead() {
+        guard needsPostResolutionRead, !postResolutionReadScheduled, !isBusy, canView, online else { return }
+        postResolutionReadScheduled = true
+        Task { [weak self] in
+            guard let self else { return }
+            self.postResolutionReadScheduled = false
+            guard self.needsPostResolutionRead else { return }
+            await self.refresh()
+        }
+    }
+
     private func reload() async {
         if let conflictReview {
             await conflictReview.refreshIfNeeded()
             return
         }
-        guard canView, online, !Task.isCancelled else { return }
+        guard canView, online, !isRefreshing, !Task.isCancelled else { return }
         let local = try? journal()
+        let readContext = try? local?.refreshContext()
         let connection = connectionGeneration
+        needsPostResolutionRead = false
         isFresh = false
         isRefreshing = true
         loadIssue = nil
-        defer { isRefreshing = false }
+        defer {
+            isRefreshing = false
+            schedulePostResolutionRead()
+        }
         do {
             let loaded = try await load()
-            guard conflictReview == nil, canShowGame, !Task.isCancelled else { return }
-            if saved?.needsReview == true, connection != connectionGeneration {
-                restoreJournal()
-                return
-            }
-            detail = loaded
-            showsLocalScorecard = false
-            showsPreviouslyConfirmedScores = false
-            isFresh = online
-            isDeleted = false
-            awaitingOwnerReadback = false
-            guard saved?.needsReview != true else { return }
+            guard conflictReview == nil, canShowGame, !Task.isCancelled, connection == connectionGeneration else { return }
             do {
-                guard let local else { throw GroupGameJournalError.unavailable }
+                guard let readContext else { throw GroupGameJournalError.unavailable }
+                let current = try journal()
+                // Check before publishing the response. The writeback checks again in the journal transaction.
+                guard try current.refreshContext() == readContext else { throw GroupGameJournalError.staleEditor }
                 let previousEditID = saved?.editID
-                saved = try local.recordConfirmed(loaded.game, access: loaded.access)
+                if saved?.needsReview != true {
+                    saved = try current.recordConfirmed(loaded.game, access: loaded.access, refreshing: readContext)
+                }
+                detail = loaded
+                showsLocalScorecard = false
+                showsPreviouslyConfirmedScores = false
+                isFresh = true
+                isDeleted = false
+                awaitingOwnerReadback = false
                 journalReadFailed = false
                 if saved?.editID != previousEditID { coordinator.journalChanged() }
                 classifiedJournalChange = coordinator.changeID
@@ -513,6 +549,8 @@ final class GroupGameScoring {
                    saved.canResume || saved.confirmed.header.version != loaded.game.header.version {
                     try showLocal(saved)
                 }
+            } catch GroupGameJournalError.staleEditor {
+                restoreJournal()
             } catch {
                 journalReadFailed = true
                 loadIssue = "Couldn’t save this scorecard on this device."
@@ -520,12 +558,25 @@ final class GroupGameScoring {
         } catch is CancellationError {
             return
         } catch {
-            guard conflictReview == nil, !Task.isCancelled else { return }
-            if saved?.needsReview == true, connection != connectionGeneration {
+            guard !Task.isCancelled, connection == connectionGeneration else { return }
+            if case GroupRosterError.accessLost = error {
+                // The shared-group loader fences membership denials independently of journal edits.
+                if let current = try? journal(), current.scope != local?.scope { return }
+                if let readContext, let local, (try? local.refreshContext()) == readContext, conflictReview == nil {
+                    flagLocalChange(in: local, hide: true)
+                }
+                _ = handleAccess(error)
+                return
+            }
+            guard conflictReview == nil else { return }
+            if let readContext, (try? journal().refreshContext()) != readContext {
                 restoreJournal()
                 return
             }
             GroupAccountLaunchDiagnostic.activeTrace?.record("Group game read failed · \(GroupAccountLaunchDiagnostic.errorCode(error))")
+            if (error as? GroupGameError) == .gameDeleted || (error as? GroupGameError) == .gameNotFound {
+                noteGameUnavailable()
+            }
             if Self.hidesLocalGame(error) { flagLocalChange(in: local, hide: true) }
             guard handleAccess(error), !Task.isCancelled else { return }
             switch error {

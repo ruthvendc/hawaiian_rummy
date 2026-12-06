@@ -3,6 +3,9 @@ import SwiftUI
 
 struct GroupGameReviewView: View {
     @State private var review: GroupGameReviewModel
+    @State private var discardConfirmation: GroupGameReviewModel.DiscardConfirmation?
+    @State private var confirmingDiscard = false
+    @State private var resolutionTask: Task<Void, Never>?
     private let ownsReview: Bool
 
     init(scope: GroupGameJournal.Scope, groups: GroupsModel) {
@@ -29,9 +32,12 @@ struct GroupGameReviewView: View {
             case .accessLost:
                 unavailable("Your local scoring changes are still on this device. Group access is required to view them.")
             case .gameUnavailable:
-                unavailable("The shared game is unavailable. Your local scoring changes are still on this device.")
+                unavailable("The shared game is unavailable.")
+                resolutionControls
             case .journalUnavailable:
                 Label("Local score details couldn’t be opened.", systemImage: "exclamationmark.circle")
+            case .resolved(let message):
+                Label(message, systemImage: "checkmark.circle")
             case let .ready(inspection, shared, condition):
                 Section("Needs review") {
                     Text("Sync stopped. Your scoring changes are still on this device.")
@@ -65,6 +71,7 @@ struct GroupGameReviewView: View {
                     Text("Reviewing these changes does not change the shared game.")
                 }
                 sharedScores(shared)
+                resolutionControls
             }
         }
         .scrollContentBackground(.hidden)
@@ -73,8 +80,65 @@ struct GroupGameReviewView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: review.context) { await review.refreshIfNeeded() }
         .onChange(of: review.journalChangeID) { _, _ in review.journalDidChange() }
+        .onChange(of: review.isScopeRunning) { wasRunning, isRunning in
+            if wasRunning && !isRunning && review.context?.gameUnavailable == true {
+                Task { await review.refresh() }
+            }
+        }
+        .onChange(of: review.context) { _, _ in
+            confirmingDiscard = false
+            discardConfirmation = nil
+        }
         .refreshable { await review.refresh() }
-        .onDisappear { if ownsReview { review.close() } }
+        .onDisappear {
+            resolutionTask?.cancel()
+            if ownsReview { review.close() } else { review.cancelResolution() }
+        }
+        .alert("Discard Local Changes?", isPresented: $confirmingDiscard, presenting: discardConfirmation) { confirmation in
+            Button("Discard Changes", role: .destructive) {
+                discardConfirmation = nil
+                resolutionTask = Task { await review.discard(confirmation) }
+            }
+            Button("Cancel", role: .cancel) { discardConfirmation = nil }
+        } message: { confirmation in
+            if let count = confirmation.changeCount, count > 1 {
+                Text("Permanently remove all \(count) reviewed changes from this device? Scores already saved to the shared game will stay as they are. You can’t undo this.")
+            } else if confirmation.changeCount == 1 {
+                Text("Permanently remove the reviewed change from this device? Scores already saved to the shared game will stay as they are. You can’t undo this.")
+            } else {
+                Text("Permanently remove the retained local changes for this game from this device? Scores already saved to the shared game will stay as they are. You can’t undo this.")
+            }
+        }
+    }
+
+    @ViewBuilder private var resolutionControls: some View {
+        let offer = review.resolutionOffer
+        Section {
+            switch offer {
+            case .hidden: EmptyView()
+            case .busy:
+                ProgressView("Synchronization is currently in progress.")
+            case .unavailable(let reason):
+                Text(reason).foregroundStyle(.secondary)
+            case .discard(let confirmation):
+                Button("Discard Local Changes", role: .destructive) {
+                    discardConfirmation = confirmation
+                    confirmingDiscard = true
+                }
+            case .checkReceipt:
+                Button("Check Save Status") { resolutionTask = Task { await review.reconcile() } }
+                Text("Local changes stay on this device while this save is unconfirmed.")
+                    .foregroundStyle(.secondary)
+            case .refreshSaved:
+                Button("Refresh Shared Scores") { resolutionTask = Task { await review.reconcile() } }
+            }
+            if let message = review.resolutionMessage {
+                switch offer {
+                case .busy, .hidden: EmptyView()
+                default: Text(message)
+                }
+            }
+        }
     }
 
     private func unavailable(_ message: String) -> some View {
