@@ -78,6 +78,7 @@ struct GameplayStandingsCard: View {
                 standingRow(standing)
             }
         }
+        .labelStyle(StandingsLabelStyle())
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding()
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
@@ -85,6 +86,14 @@ struct GameplayStandingsCard: View {
 
     static func currentRound(_ standings: [GameplayStanding]) -> Self {
         Self(title: "This Round", detail: "Round scores start at zero. Lower is better.", standings: standings)
+    }
+
+    @ViewBuilder
+    static func overall(currentRoundNumber: Int, standings: @autoclosure () -> [GameplayStanding]) -> some View {
+        if currentRoundNumber > 1 {
+            Self(title: "Overall Standings", detail: "Lowest total across all rounds wins.", standings: standings())
+                .id(OverallStandingsScrollTarget.card)
+        }
     }
 
     private func standingRow(_ standing: GameplayStanding) -> some View {
@@ -118,5 +127,31 @@ struct GameplayStandingsCard: View {
             }
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+private enum OverallStandingsScrollTarget: Hashable {
+    case card
+}
+
+extension View {
+    func revealingOverallStandings(afterAdvance request: Binding<Bool>, activeRound: Int?) -> some View {
+        let shouldReveal = request.wrappedValue && activeRound == 2
+        return ScrollViewReader { proxy in
+            self.task(id: shouldReveal) {
+                guard shouldReveal else { return }
+                proxy.scrollTo(OverallStandingsScrollTarget.card, anchor: .top)
+                request.wrappedValue = false
+            }
+        }
+    }
+}
+
+private struct StandingsLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 4) {
+            configuration.icon.imageScale(.medium)
+            configuration.title
+        }
     }
 }

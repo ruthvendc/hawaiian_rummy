@@ -1,7 +1,8 @@
 import SwiftUI
 
-struct RoundResultsView: View {
+private struct RoundResultsView: View {
     let round: GameRound
+    let editHand: (PersonalScoreTarget) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -17,8 +18,14 @@ struct RoundResultsView: View {
         }
         .padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
         VStack(alignment: .leading, spacing: 10) {
-            Text("Hand-by-Hand Scores").font(.headline)
-            GameplayScoreMatrix(card: GameplayScorecard(personal: round))
+            Text("Hand-by-Hand Scores")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            GameplayScoreMatrix(card: GameplayScorecard(personal: round), roundNumber: round.number,
+                                fillsAvailableWidth: true) { hand in
+                let target = PersonalScoreTarget(round: round, hand: hand.hand, purpose: .completedCorrection)
+                if target.isAvailable { editHand(target) }
+            }
         }
         .padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
     }
@@ -48,7 +55,7 @@ struct OverallStandingsView: View {
 
 struct GameFinalView: View {
     let game: Game
-    @State private var correction: LevelCorrection?
+    let editHand: (PersonalScoreTarget) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -66,26 +73,9 @@ struct GameFinalView: View {
                 .padding(.vertical, 8)
             Text("Round-by-Round Results")
                 .font(.title3.bold())
-            ForEach(game.sortedRounds) { RoundResultsView(round: $0) }
-            Menu("Edit a Recorded Hand") {
-                ForEach(game.sortedRounds) { round in
-                    ForEach(round.sortedLevels) { level in
-                        Button("Round \(round.number), Hand \(level.levelNumber)") {
-                            correction = LevelCorrection(round: round, levelNumber: level.levelNumber)
-                        }
-                    }
-                }
+            ForEach(game.sortedRounds) { round in
+                RoundResultsView(round: round, editHand: editHand)
             }
-            .buttonStyle(.bordered)
-        }
-        .sheet(item: $correction) { correction in
-            ScoreEntryView(round: correction.round, levelNumber: correction.levelNumber)
         }
     }
-}
-
-private struct LevelCorrection: Identifiable {
-    let round: GameRound
-    let levelNumber: Int
-    var id: String { "\(round.id.uuidString)-\(levelNumber)" }
 }

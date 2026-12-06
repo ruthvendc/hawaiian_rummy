@@ -19,6 +19,7 @@ final class GroupGameScoring {
     }
 
     struct Draft {
+        let id = UUID()
         let round: Int
         let hand: Int
         let participants: [GroupGameParticipant]
@@ -56,6 +57,7 @@ final class GroupGameScoring {
 
     private(set) var detail: Detail?
     private(set) var draft: Draft?
+    private(set) var suspendedEntry: Draft?
     private(set) var isRefreshing = false
     private(set) var isSubmitting = false {
         didSet { if !isSubmitting { schedulePostResolutionRead() } }
@@ -163,6 +165,9 @@ final class GroupGameScoring {
             saved?.isEligible == true && saved?.needsReview == false
     }
     var canStartChange: Bool { canScore && draft == nil }
+    var canBeginCorrection: Bool {
+        canPresentOrdinaryGame && canScore && editVersion != nil && draft?.isCorrection != true && !draftNeedsReview
+    }
     var editVersion: EditVersion? {
         guard let saved, let header = detail?.game.header, showsLocalScorecard else { return nil }
         return EditVersion(confirmed: header.version, local: saved.editID)
@@ -205,9 +210,13 @@ final class GroupGameScoring {
     }
     var canReviewDraft: Bool {
         guard canScore, let draft, let round = round(number: draft.round), draftNeedsReview else { return false }
+        if draft.isCorrection { return savedDraftHand != nil }
         return acceptsHand(draft.hand, in: round)
     }
-    var canSaveDraft: Bool { canScore && !draftNeedsReview && draft?.scores != nil }
+    var canSaveDraft: Bool {
+        guard canScore, let draft, !draftNeedsReview, draft.scores != nil else { return false }
+        return !draft.isCorrection || savedDraftHand != nil
+    }
 
     func refresh(forceConflictRead: Bool = false) async {
         guard canView, !isBusy else { return }
@@ -232,6 +241,7 @@ final class GroupGameScoring {
         }
         detail = nil
         draft = nil
+        suspendedEntry = nil
         saved = nil
         journalReadFailed = false
         journalWasRead = false
@@ -250,35 +260,54 @@ final class GroupGameScoring {
     }
 
     func beginScores(round number: Int, hand: Int) {
-        guard canStartChange, let game = detail?.game, let version = editVersion,
+        guard canStartChange,
               let round = round(number: number), acceptsHand(hand, in: round) else { return }
         let existing = round.hands.first { $0.number == hand }
+        startDraft(round: number, hand: hand, existing: existing)
+    }
+
+    func beginCorrection(round number: Int, hand: Int) {
+        guard canBeginCorrection, let round = round(number: number), acceptsHand(hand, in: round),
+              let existing = round.hands.first(where: { $0.number == hand }) else { return }
+        suspendedEntry = draft
+        startDraft(round: number, hand: hand, existing: existing)
+    }
+
+    private func startDraft(round number: Int, hand: Int, existing: GroupGameHand?) {
+        guard let game = detail?.game, let version = editVersion else { return }
         let values = Dictionary(uniqueKeysWithValues: (existing?.scores ?? []).map { ($0.playerID, String($0.points)) })
         draft = Draft(round: number, hand: hand, participants: game.header.participants, isCorrection: existing != nil,
                       originalValues: values, version: version, values: values)
         changeIssue = nil
     }
 
-    func updateScore(for id: UUID, value: String) {
-        guard !isSubmitting, canView, detail?.canScore == true else { return }
+    func updateScore(for id: UUID, value: String, draftID: UUID? = nil) {
+        guard !isSubmitting, canView, detail?.canScore == true,
+              draftID == nil || draft?.id == draftID else { return }
         draft?.values[id] = value
     }
 
-    func closeDraft() {
-        guard !isSubmitting else { return }
-        draft = nil
+    func closeDraft(draftID: UUID? = nil) {
+        guard !isSubmitting, draftID == nil || draft?.id == draftID else { return }
+        finishScoreDraft()
     }
 
-    func reviewDraft() {
-        guard canReviewDraft, let editVersion else { return }
+    func reviewDraft(draftID: UUID? = nil) {
+        guard canReviewDraft, let editVersion, draftID == nil || draft?.id == draftID else { return }
         draft?.version = editVersion
         changeIssue = nil
     }
 
-    func saveDraft() async {
-        guard canSaveDraft, let draft, let scores = draft.scores else { return }
+    func saveDraft(draftID: UUID? = nil) async {
+        guard canSaveDraft, let draft, draftID == nil || draft.id == draftID, let scores = draft.scores else { return }
         await saveScore(.saveHand(round: draft.round, hand: GroupGameHand(number: draft.hand, scores: scores)),
                         from: draft.version)
+    }
+
+    private func finishScoreDraft() {
+        // Preserve the original edit version so a changed scorecard uses the existing review flow.
+        draft = suspendedEntry
+        suspendedEntry = nil
     }
 
     func advance(from version: EditVersion) async {
@@ -347,7 +376,7 @@ final class GroupGameScoring {
         do {
             let local = try journal()
             let entry = try local.append(action, editID: version.local, submitImmediately: submitImmediately)
-            if case .saveHand = action { draft = nil }
+            if case .saveHand = action { finishScoreDraft() }
             try showLocal(entry)
             coordinator.journalChanged()
             if entry.operations.last?.state == .pendingConfirmation {
@@ -618,6 +647,7 @@ final class GroupGameScoring {
     private func markDeleted() {
         detail = nil
         draft = nil
+        suspendedEntry = nil
         showsLocalScorecard = false
         showsPreviouslyConfirmedScores = false
         awaitingOwnerReadback = false

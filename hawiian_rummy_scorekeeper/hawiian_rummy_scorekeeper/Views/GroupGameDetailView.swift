@@ -7,6 +7,8 @@ struct GroupGameDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var hasPath: Bool?
     @State private var scoring: GroupGameScoring
+    @State private var scoresheetRound = ScoresheetRoundSelection()
+    @State private var revealOverallStandings = false
     @State private var reviewing: ReviewPresentation?
     @State private var showingScoreEntry = false
     @State private var reassigning: GroupGameHeader?
@@ -37,6 +39,8 @@ struct GroupGameDetailView: View {
                                        description: Text("Verify your iCloud account and group access to see saved scores."))
             }
         }
+        .revealingOverallStandings(afterAdvance: $revealOverallStandings,
+                                   activeRound: ordinaryActiveGame?.game.rounds.last?.id.number)
         .background(Color.softPurpleBackground)
         .scrollContentBackground(.hidden)
         .contentMargins(.top, ordinaryActiveGame == nil ? nil : 8, for: .scrollContent)
@@ -73,7 +77,7 @@ struct GroupGameDetailView: View {
             showingScoreEntry = canShowDraft
         }
         .sheet(isPresented: $showingScoreEntry, onDismiss: {
-            if let draft = scoring.draft, draft.values == draft.originalValues { scoring.closeDraft() }
+            if let draft = scoring.draft, draft.values == draft.originalValues { scoring.closeDraft(draftID: draft.id) }
         }) {
             GroupGameScoreEntryView(scoring: scoring)
         }
@@ -115,7 +119,7 @@ struct GroupGameDetailView: View {
 
     @ViewBuilder private var ordinaryContent: some View {
         if let detail = ordinaryActiveGame, let round = detail.game.rounds.last {
-            activeGameRow(detail.game, round: round, scorekeeper: detail.scorekeeperName,
+            activeGameRows(detail.game, round: round, scorekeeper: detail.scorekeeperName,
                           readOnly: !detail.canScore || scoring.showsPreviouslyConfirmedScores,
                           previouslyConfirmed: scoring.showsPreviouslyConfirmedScores)
         } else {
@@ -222,7 +226,7 @@ struct GroupGameDetailView: View {
         _ game: GroupGameSnapshot, scorekeeper: String? = nil, readOnly: Bool, previouslyConfirmed: Bool = false
     ) -> some View {
         if game.header.status == .inProgress, let round = game.rounds.last {
-            activeGameRow(game, round: round, scorekeeper: scorekeeper, readOnly: readOnly,
+            activeGameRows(game, round: round, scorekeeper: scorekeeper, readOnly: readOnly,
                           previouslyConfirmed: previouslyConfirmed)
         } else {
             Section {
@@ -235,16 +239,18 @@ struct GroupGameDetailView: View {
                     manageGame(header)
                 }
             }
-            Section {
-                GroupGameStandings(rows: game.standings())
-            } header: {
-                switch game.header.status {
-                case .inProgress: Text("Overall Standings")
-                case .completed: Text("Final Standings")
-                case .cancelled: Text("Standings at Cancellation")
+            if game.header.status != .inProgress {
+                Section {
+                    GroupGameStandings(rows: game.standings())
+                } header: {
+                    if game.header.status == .completed {
+                        Text("Final Standings")
+                    } else {
+                        Text("Standings at Cancellation")
+                    }
+                } footer: {
+                    if game.header.status == .completed { Text("Lowest total across all rounds wins.") }
                 }
-            } footer: {
-                if game.header.status != .cancelled { Text("Lowest total across all rounds wins.") }
             }
             ForEach(game.rounds) { round in
                 Section("Round \(round.id.number) Scores") {
@@ -252,8 +258,13 @@ struct GroupGameDetailView: View {
                         Text("No scores entered").foregroundStyle(.secondary)
                     } else {
                         GroupGameStandings(rows: game.standings(round: round))
-                        ForEach(round.hands, id: \.number) { hand in
-                            GroupGameHandScores(hand: hand, participants: game.header.participants)
+                        if game.header.status == .completed && scoring.canPresentOrdinaryGame {
+                            GameplayScoreMatrix(card: GameplayScorecard(group: round, in: game),
+                                                roundNumber: round.id.number, fillsAvailableWidth: true)
+                        } else {
+                            ForEach(round.hands, id: \.number) { hand in
+                                GroupGameHandScores(hand: hand, participants: game.header.participants)
+                            }
                         }
                     }
                 }
@@ -261,12 +272,13 @@ struct GroupGameDetailView: View {
         }
     }
 
-    private func activeGameRow(
+    @ViewBuilder private func activeGameRows(
         _ game: GroupGameSnapshot, round: GroupGameRound, scorekeeper: String?, readOnly: Bool, previouslyConfirmed: Bool
     ) -> some View {
         let next = LevelDefinition.all.dropFirst(round.hands.count).first
         let canEdit = !readOnly && scoring.canStartChange
-        return VStack(alignment: .leading, spacing: 18) {
+        let editHand: ((ScoresheetHandTarget) -> Void)? = canEdit && scoring.canBeginCorrection ? { beginCorrection($0) } : nil
+        VStack(alignment: .leading, spacing: 18) {
             activeGameSummary(game.header, scorekeeper: scorekeeper, readOnly: readOnly,
                               previouslyConfirmed: previouslyConfirmed)
             if !scoring.hasWorkToReview {
@@ -287,7 +299,13 @@ struct GroupGameDetailView: View {
                     }
                 } else if let version = scoring.editVersion {
                     Button {
-                        Task { await scoring.advance(from: version) }
+                        revealOverallStandings = round.id.number == 1
+                        Task {
+                            await scoring.advance(from: version)
+                            if ordinaryActiveGame?.game.rounds.last?.id.number != 2 {
+                                revealOverallStandings = false
+                            }
+                        }
                     } label: {
                         Label("Play Another Round", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
                     }
@@ -295,24 +313,29 @@ struct GroupGameDetailView: View {
                 }
             }
             GameplayStandingsCard.currentRound(GameplayStanding.group(game, round: round))
-            GroupGameplayScoresheet(game: game)
-            if canEdit {
-                correctionActions(game, currentRound: round)
-            }
-            GameplayStandingsCard(title: "Overall Standings", detail: "Lowest total across all rounds wins.",
-                                  standings: GameplayStanding.group(game))
-            if canEdit, let version = scoring.editVersion {
-                Button("End Game", role: .destructive) {
-                    confirmation = .end(version)
-                    confirming = true
-                }
-                .frame(maxWidth: .infinity)
-                .buttonStyle(.bordered)
-            }
+            GroupGameplayScoresheet(game: game, selection: $scoresheetRound, editHand: editHand)
         }
         .padding(.vertical, 8)
         .listRowInsets(EdgeInsets())
         .listRowBackground(Color.clear)
+        .listRowSeparator(.hidden)
+
+        GameplayStandingsCard.overall(currentRoundNumber: round.id.number, standings: GameplayStanding.group(game))
+            .listRowInsets(EdgeInsets(top: 10, leading: 0, bottom: 8, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+
+        if canEdit, let version = scoring.editVersion {
+            Button("End Game", role: .destructive) {
+                confirmation = .end(version)
+                confirming = true
+            }
+            .frame(maxWidth: .infinity)
+            .buttonStyle(.bordered)
+            .listRowInsets(EdgeInsets(top: 10, leading: 0, bottom: 8, trailing: 0))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+        }
     }
 
     private func activeGameSummary(
@@ -366,33 +389,8 @@ struct GroupGameDetailView: View {
         }
     }
 
-    @ViewBuilder private func correctionActions(_ game: GroupGameSnapshot, currentRound: GroupGameRound) -> some View {
-        let previous = currentRound.hands.last?.number
-        if let previous {
-            Button("Edit Previous Hand") {
-                scoring.beginScores(round: currentRound.id.number, hand: previous)
-            }
-            .frame(maxWidth: .infinity)
-            .buttonStyle(.bordered)
-        }
-        let earlierHands = game.rounds.compactMap { round -> (number: Int, hands: [GroupGameHand])? in
-            let hands = round.hands.filter { round.id != currentRound.id || $0.number != previous }
-            return hands.isEmpty ? nil : (round.id.number, hands)
-        }
-        if !earlierHands.isEmpty {
-            Menu("Edit Other Hands") {
-                ForEach(earlierHands, id: \.number) { round in
-                    Menu("Round \(round.number)") {
-                        ForEach(round.hands, id: \.number) { hand in
-                            Button("Hand \(hand.number)") {
-                                scoring.beginScores(round: round.number, hand: hand.number)
-                            }
-                        }
-                    }
-                }
-            }
-            .buttonStyle(.bordered)
-        }
+    private func beginCorrection(_ target: ScoresheetHandTarget) {
+        scoring.beginCorrection(round: target.round, hand: target.hand)
     }
 }
 
@@ -540,12 +538,14 @@ private struct GroupGameConnectionStatus: View {
 
 private struct GroupGameplayScoresheet: View {
     let game: GroupGameSnapshot
+    @Binding var selection: ScoresheetRoundSelection
+    var editHand: ((ScoresheetHandTarget) -> Void)?
 
     var body: some View {
         if let round = game.rounds.last {
             let currentHand = LevelDefinition.all.dropFirst(round.hands.count).first?.number
             GameplayScoresheet(currentRound: round.id.number, currentHand: currentHand,
-                               roundNumbers: game.rounds.map(\.id.number)) { number in
+                               roundNumbers: game.rounds.map(\.id.number), selection: $selection, editHand: editHand) { number in
                 game.rounds.first { $0.id.number == number }.map { GameplayScorecard(group: $0, in: game) }
             }
         }
@@ -554,68 +554,94 @@ private struct GroupGameplayScoresheet: View {
 
 private struct GroupGameScoreEntryView: View {
     let scoring: GroupGameScoring
-    @State private var confirmingDiscard = false
+    @State private var scoresheetRound = ScoresheetRoundSelection()
 
     var body: some View {
         NavigationStack {
             if scoring.canPresentOrdinaryGame, scoring.canShowGame, let draft = scoring.draft {
-                let status = GroupGameConnectionStatus(scoring: scoring, checkingConnection: false)
-                let showRefresh = scoring.online && !scoring.hasLiveSnapshot && !scoring.isBusy
-                let showNotice = !status.isRoutine || showRefresh || scoring.detail?.canScore == false
-                GameplayScoreForm(round: draft.round, hand: draft.hand, isCorrection: draft.isCorrection,
-                                  canSave: scoring.canSaveDraft, canCancel: !scoring.isSubmitting,
-                                  cancel: { cancel(draft) }, save: { Task { await scoring.saveDraft() } }) {
-                    if showNotice {
-                        Section {
-                            status
-                            if showRefresh {
-                                Button("Refresh Scores") { Task { await scoring.refresh() } }
-                            }
-                            if scoring.detail?.canScore == false {
-                                Label("This game is now read only.", systemImage: "lock")
-                            }
-                        }
-                    }
-                    if scoring.draftNeedsReview { reviewSection(draft) }
-                    Section {
-                        ForEach(draft.participants, id: \.playerID) { player in
-                            PlayerScoreField(name: player.displayName, score: Binding(
-                                get: { scoring.draft?.values[player.playerID] ?? "" },
-                                set: { scoring.updateScore(for: player.playerID, value: $0) }
-                            ))
-                        }
-                        .disabled(scoring.isSubmitting || scoring.detail?.canScore != true)
-                    } header: {
-                        Text("Scores")
-                    } footer: {
-                        if !showNotice && draft.isCorrection { status }
-                    }
-                    if !draft.isCorrection, let game = scoring.detail?.game {
-                        Section {
-                            GroupGameplayScoresheet(game: game)
-                        } footer: {
-                            if !showNotice { status }
-                        }
-                    }
-                }
-                .confirmationDialog("Discard your score entries?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
-                    Button("Discard", role: .destructive) { scoring.closeDraft() }
-                }
-                .interactiveDismissDisabled(draft.values != draft.originalValues)
+                GroupGameDraftForm(scoring: scoring, draft: draft, scoresheetRound: $scoresheetRound)
+                    .id(draft.id)
             }
+        }
+        .interactiveDismissDisabled(scoring.suspendedEntry != nil || scoring.isSubmitting ||
+                                    scoring.draft.map { $0.values != $0.originalValues } == true)
+    }
+}
+
+private struct GroupGameDraftForm: View {
+    let scoring: GroupGameScoring
+    let draft: GroupGameScoring.Draft
+    @Binding var scoresheetRound: ScoresheetRoundSelection
+    @State private var confirmingDiscard = false
+
+    var body: some View {
+        let status = GroupGameConnectionStatus(scoring: scoring, checkingConnection: false)
+        let showRefresh = scoring.online && !scoring.hasLiveSnapshot && !scoring.isBusy
+        let showNotice = !status.isRoutine || showRefresh || scoring.detail?.canScore == false
+        let returnTo = scoring.suspendedEntry.map { ScoresheetHandTarget(round: $0.round, hand: $0.hand) }
+        let editHand: ((ScoresheetHandTarget) -> Void)? = scoring.canBeginCorrection ? { beginCorrection($0) } : nil
+        GameplayScoreForm(round: draft.round, hand: draft.hand, isCorrection: draft.isCorrection,
+                          canSave: scoring.canSaveDraft, canCancel: !scoring.isSubmitting, returnTo: returnTo,
+                          cancel: cancel, save: { Task { await scoring.saveDraft(draftID: draft.id) } }) {
+            if showNotice {
+                Section {
+                    status
+                    if showRefresh {
+                        Button("Refresh Scores") { Task { await scoring.refresh() } }
+                    }
+                    if scoring.detail?.canScore == false {
+                        Label("This game is now read only.", systemImage: "lock")
+                    }
+                }
+            }
+            if scoring.draftNeedsReview { reviewSection }
+            Section {
+                ForEach(draft.participants, id: \.playerID) { player in
+                    PlayerScoreField(name: player.displayName, score: scoreBinding(for: player.playerID))
+                }
+                .disabled(scoring.isSubmitting || scoring.detail?.canScore != true)
+            } header: {
+                Text("Scores")
+            } footer: {
+                if !showNotice && draft.isCorrection { status }
+            }
+            if !draft.isCorrection, let game = scoring.detail?.game {
+                Section {
+                    GroupGameplayScoresheet(game: game, selection: $scoresheetRound, editHand: editHand)
+                } footer: {
+                    if !showNotice { status }
+                }
+            }
+        }
+        .confirmationDialog("Discard your score entries?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button("Discard", role: .destructive) { scoring.closeDraft(draftID: draft.id) }
         }
     }
 
-    private func cancel(_ draft: GroupGameScoring.Draft) {
+    private func scoreBinding(for player: UUID) -> Binding<String> {
+        Binding(get: {
+            if let current = scoring.draft, current.id == draft.id { return current.values[player] ?? "" }
+            return draft.values[player] ?? ""
+        }, set: { scoring.updateScore(for: player, value: $0, draftID: draft.id) })
+    }
+
+    private func beginCorrection(_ target: ScoresheetHandTarget) {
+        guard scoring.draft?.id == draft.id else { return }
+        scoring.beginCorrection(round: target.round, hand: target.hand)
+    }
+
+    private func cancel() {
         if draft.values == draft.originalValues {
-            scoring.closeDraft()
+            scoring.closeDraft(draftID: draft.id)
         } else {
             confirmingDiscard = true
         }
     }
 
-    private func reviewSection(_ draft: GroupGameScoring.Draft) -> some View {
+    private var reviewSection: some View {
         Section("Latest Saved Scores") {
+            Text("The scorecard changed while your entries were open. Review the saved scores before continuing.")
+                .foregroundStyle(.secondary)
             if let saved = scoring.savedDraftHand {
                 ForEach(draft.participants, id: \.playerID) { player in
                     if let score = saved.scores.first(where: { $0.playerID == player.playerID }) {
@@ -626,7 +652,7 @@ private struct GroupGameScoreEntryView: View {
                 Text("No saved scores for this hand.").foregroundStyle(.secondary)
             }
             if scoring.canReviewDraft {
-                Button("Keep My Entries") { scoring.reviewDraft() }
+                Button("Keep My Entries") { scoring.reviewDraft(draftID: draft.id) }
             }
         }
     }

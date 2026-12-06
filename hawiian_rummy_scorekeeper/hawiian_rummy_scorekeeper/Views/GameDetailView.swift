@@ -4,8 +4,8 @@ import SwiftData
 struct GameDetailView: View {
     @Environment(\.modelContext) private var context
     @Environment(\.personalDeletionTargets) private var deletionTargets
-    @State private var scoreLevel = 1
-    @State private var showingScoreEntry = false
+    @State private var scoreTarget: PersonalScoreTarget?
+    @State private var revealOverallStandings = false
     @State private var showEndConfirmation = false
     @State private var showingRename = false
     @State private var renamedTitle = ""
@@ -29,13 +29,14 @@ struct GameDetailView: View {
             VStack(alignment: .leading, spacing: 18) {
                 KeepScreenOnToggle()
                 if game.isComplete {
-                    GameFinalView(game: game)
+                    GameFinalView(game: game) { scoreTarget = $0 }
                 } else if let round = currentRound {
                     activeContent(round)
                 }
             }
             .padding()
         }
+        .revealingOverallStandings(afterAdvance: $revealOverallStandings, activeRound: currentRound?.number)
         .background(Color.softPurpleBackground)
         .keepsScreenOnDuringGameplay()
         .toolbarBackground(Color.softPurpleBackground, for: .navigationBar)
@@ -50,8 +51,8 @@ struct GameDetailView: View {
                 }
             }
         }
-        .sheet(isPresented: $showingScoreEntry) {
-            if let currentRound { ScoreEntryView(round: currentRound, levelNumber: scoreLevel) }
+        .sheet(item: $scoreTarget) { target in
+            ScoreEntryView(target: target)
         }
         .alert("Rename Game", isPresented: $showingRename) {
             TextField("Game name", text: $renamedTitle)
@@ -79,7 +80,10 @@ struct GameDetailView: View {
 
     @ViewBuilder private func activeContent(_ round: GameRound) -> some View {
         if round.isComplete {
-            RoundCompletionView(game: game, round: round, endGame: { showEndConfirmation = true })
+            RoundCompletionView(game: game, round: round,
+                                editHand: { scoreTarget = $0 },
+                                onAdvance: { revealOverallStandings = $0.number == 2 },
+                                endGame: { showEndConfirmation = true })
         } else {
             let nextLevel = (round.levels?.count ?? 0) + 1
             let definition = LevelDefinition.definition(for: nextLevel)
@@ -91,23 +95,12 @@ struct GameDetailView: View {
                     .background(Color.warmGold.opacity(0.2), in: RoundedRectangle(cornerRadius: 14))
             }
             EnterGameplayScoresButton {
-                scoreLevel = nextLevel
-                showingScoreEntry = true
+                let target = PersonalScoreTarget(round: round, hand: nextLevel, purpose: .enter)
+                if target.isAvailable { scoreTarget = target }
             }
             GameplayStandingsCard.currentRound(GameplayStanding.personalRound(round))
-            PersonalGameplayScoresheet(round: round, currentHand: nextLevel)
-            if let previous = round.levels?.map(\.levelNumber).max() {
-                Button("Edit Previous Hand") {
-                    scoreLevel = previous
-                    showingScoreEntry = true
-                }
-                .frame(maxWidth: .infinity)
-                .buttonStyle(.bordered)
-            }
-            if game.sortedRounds.count > 1 {
-                GameplayStandingsCard(title: "Overall Standings", detail: "Lowest total across all rounds wins.",
-                                      standings: GameplayStanding.personalOverall(game))
-            }
+            PersonalGameplayScoresheet(round: round, currentHand: nextLevel) { scoreTarget = $0 }
+            GameplayStandingsCard.overall(currentRoundNumber: round.number, standings: GameplayStanding.personalOverall(game))
             Button("End Game", role: .destructive) { showEndConfirmation = true }
                 .frame(maxWidth: .infinity)
                 .buttonStyle(.bordered)
@@ -176,16 +169,19 @@ private struct RoundCompletionView: View {
     @State private var showingSaveError = false
     let game: Game
     let round: GameRound
+    let editHand: (PersonalScoreTarget) -> Void
+    let onAdvance: (GameRound) -> Void
     let endGame: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 18) {
             Text("Round \(round.number) complete!").font(.title.bold())
             Text("The round is in the books. Would you like to keep playing?").foregroundStyle(.secondary)
             Button {
-                _ = GameRules.createRound(in: game)
+                let next = GameRules.createRound(in: game)
                 do {
                     try context.save()
+                    onAdvance(next)
                 } catch {
                     context.rollback()
                     showingSaveError = true
@@ -196,10 +192,8 @@ private struct RoundCompletionView: View {
             .buttonStyle(.borderedProminent).controlSize(.large)
             .disabled(round.orderedParticipants.isEmpty)
             GameplayStandingsCard.currentRound(GameplayStanding.personalRound(round))
-            PersonalGameplayScoresheet(round: round, currentHand: nil)
-            GameplayStandingsCard(title: "Overall Through Round \(round.number)",
-                                  detail: "Lowest total across all rounds wins.",
-                                  standings: GameplayStanding.personalOverall(game))
+            PersonalGameplayScoresheet(round: round, currentHand: nil, editHand: editHand)
+            GameplayStandingsCard.overall(currentRoundNumber: round.number, standings: GameplayStanding.personalOverall(game))
             Button("End Game", role: .destructive, action: endGame)
                 .frame(maxWidth: .infinity).buttonStyle(.bordered)
         }

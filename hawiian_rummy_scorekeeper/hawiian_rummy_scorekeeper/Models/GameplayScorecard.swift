@@ -1,5 +1,10 @@
 import Foundation
 
+struct ScoresheetHandTarget: Equatable {
+    let round: Int
+    let hand: Int
+}
+
 struct GameplayStanding: Identifiable {
     let id: UUID
     let name: String
@@ -36,7 +41,9 @@ struct GameplayScorecard {
 
     struct Hand: Identifiable {
         let number: Int
-        let scores: [UUID: Int]
+        let recordedScores: [UUID: Int]?
+        var scores: [UUID: Int] { recordedScores ?? [:] }
+        var isRecorded: Bool { recordedScores != nil }
         var id: Int { number }
     }
 
@@ -47,7 +54,8 @@ struct GameplayScorecard {
         let levels = round.sortedLevels
         self.init(players: round.orderedParticipants.map { ($0.id, $0.displayName) },
                   standings: GameplayStanding.personalRound(round)) { number in
-            let entries = levels.first { $0.levelNumber == number }?.entries ?? []
+            guard let level = levels.first(where: { $0.levelNumber == number }) else { return nil }
+            let entries = level.entries ?? []
             return Dictionary(entries.compactMap { entry in
                 entry.participant.map { ($0.id, entry.score) }
             }, uniquingKeysWith: { first, _ in first })
@@ -57,13 +65,13 @@ struct GameplayScorecard {
     init(group round: GroupGameRound, in game: GroupGameSnapshot) {
         self.init(players: game.header.participants.map { ($0.playerID, $0.displayName) },
                   standings: GameplayStanding.group(game, round: round)) { number in
-            let scores = round.hands.first { $0.number == number }?.scores ?? []
-            return Dictionary(scores.map { ($0.playerID, $0.points) }, uniquingKeysWith: { first, _ in first })
+            guard let hand = round.hands.first(where: { $0.number == number }) else { return nil }
+            return Dictionary(hand.scores.map { ($0.playerID, $0.points) }, uniquingKeysWith: { first, _ in first })
         }
     }
 
-    private init(players: [(id: UUID, name: String)], standings: [GameplayStanding], scores: (Int) -> [UUID: Int]) {
-        let hands = LevelDefinition.all.map { Hand(number: $0.number, scores: scores($0.number)) }
+    private init(players: [(id: UUID, name: String)], standings: [GameplayStanding], scores: (Int) -> [UUID: Int]?) {
+        let hands = LevelDefinition.all.map { Hand(number: $0.number, recordedScores: scores($0.number)) }
         let hasScores = hands.contains { !$0.scores.isEmpty }
         let standingsByID = Dictionary(standings.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         self.hands = hands

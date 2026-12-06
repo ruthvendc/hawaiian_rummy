@@ -4,8 +4,9 @@ struct GameplayScoresheet: View {
     let currentRound: Int
     let currentHand: Int?
     let roundNumbers: [Int]
+    @Binding var selection: ScoresheetRoundSelection
+    var editHand: ((ScoresheetHandTarget) -> Void)?
     let scorecard: (Int) -> GameplayScorecard?
-    @State private var selection = ScoresheetRoundSelection()
 
     private var displayedRound: Int {
         selection.displayedRound(current: currentRound, available: roundNumbers)
@@ -25,7 +26,15 @@ struct GameplayScoresheet: View {
                 }
             }
             if let card = scorecard(displayedRound), !card.columns.isEmpty {
-                GameplayScoreMatrix(card: card, currentHand: displayedRound == currentRound ? currentHand : nil)
+                let round = displayedRound
+                if editHand != nil && card.hands.contains(where: \.isRecorded) {
+                    Text("Tap a recorded hand to edit its scores.")
+                        .font(.caption)
+                        .foregroundStyle(.primary.opacity(0.72))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                GameplayScoreMatrix(card: card, currentHand: round == currentRound ? currentHand : nil,
+                                    roundNumber: round, editHand: editHand)
             } else {
                 Text("No players to display.").foregroundStyle(.secondary)
             }
@@ -76,86 +85,173 @@ struct GameplayScoresheet: View {
 struct GameplayScoreMatrix: View {
     let card: GameplayScorecard
     var currentHand: Int?
+    var roundNumber: Int?
+    var fillsAvailableWidth = false
+    var editHand: ((ScoresheetHandTarget) -> Void)?
     @ScaledMetric(relativeTo: .subheadline) private var nameWidth = 92.0
-    @ScaledMetric(relativeTo: .caption) private var handWidth = 54.0
+    @ScaledMetric(relativeTo: .caption) private var handWidth = 76.0
     @ScaledMetric(relativeTo: .body) private var rowHeight = 36.0
-    @ScaledMetric(relativeTo: .body) private var headerHeight = 44.0
+    @ScaledMetric(relativeTo: .subheadline) private var headerHeight = 46.0
     @ScaledMetric(relativeTo: .body) private var currentRowHeight = 42.0
+    @ScaledMetric(relativeTo: .caption) private var pencilSize = 18.0
+
+    private var handColumnWidth: CGFloat { min(handWidth, 160) }
+    private var nameColumnWidth: CGFloat { min(nameWidth, 180) }
+    private var totalHeight: CGFloat { max(36, rowHeight) }
 
     var body: some View {
-        ScrollView(.horizontal) {
-            Grid(horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
-                    cell(height: headerHeight) { Text("Hand").font(.subheadline.bold()) }
-                    ForEach(card.columns) { column in
-                        cell(height: headerHeight) {
-                            Text(column.name)
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(2)
-                                .multilineTextAlignment(.center)
-                                .frame(width: min(nameWidth, 180))
-                                .accessibilityLabel(column.name)
-                        }
-                    }
+        ViewThatFits(in: .horizontal) {
+            if fillsAvailableWidth && card.columns.count == 2 {
+                HStack(spacing: 0) {
+                    handColumn
+                    playerColumns(expanded: true)
                 }
-                .background(Color.grammyLavender.opacity(0.65))
-                .accessibilityAddTraits(.isHeader)
-
-                ForEach(card.hands) { hand in
-                    let height = hand.number == currentHand ? currentRowHeight : rowHeight
-                    GridRow {
-                        cell(height: height) {
-                            VStack(spacing: 1) {
-                                Text(hand.number, format: .number).font(.subheadline.monospacedDigit().weight(.semibold))
-                                if hand.number == currentHand {
-                                    Text("Current").font(.caption2.weight(.semibold))
-                                }
-                            }
-                            .frame(minWidth: min(handWidth, 110))
-                            .foregroundStyle(hand.number == currentHand ? Color.grammyPurple : Color.primary)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel(hand.number == currentHand ? "Hand \(hand.number), current hand" : "Hand \(hand.number)")
-                        }
-                        ForEach(card.columns) { column in
-                            let score = hand.scores[column.id]
-                            cell(height: height) {
-                                Text(score.map(String.init) ?? "—")
-                                    .font(.body.monospacedDigit())
-                                    .foregroundStyle(.primary.opacity(score == nil ? 0.62 : 1))
-                                    .accessibilityLabel("Hand \(hand.number), \(column.name)")
-                                    .accessibilityValue(score.map(String.init) ?? "Unplayed")
-                            }
-                        }
-                    }
-                    .background(hand.number == currentHand ? Color.grammyLavender.opacity(0.55) : .clear)
-                }
-
-                GridRow {
-                    cell(height: rowHeight) { Text("Total").font(.subheadline.bold()) }
-                    ForEach(card.columns) { column in
-                        cell(height: rowHeight) {
-                            HStack(spacing: 4) {
-                                if column.isLeader {
-                                    crown
-                                }
-                                Text(column.total).font(.body.monospacedDigit().bold())
-                                if column.isLeader {
-                                    crown.hidden()
-                                }
-                            }
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("\(column.name), round total")
-                            .accessibilityValue(column.isLeader ? "\(column.total), leader" : column.total)
-                        }
-                    }
-                }
-                .background(Color.grammyLavender.opacity(0.65))
+                .frame(minWidth: handColumnWidth + 2 * (nameColumnWidth + 16))
             }
-            .background(Color.grammySurface)
-            .clipShape(.rect(cornerRadius: 10))
-            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary) }
+            HStack(spacing: 0) {
+                handColumn
+                playerColumns()
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            HStack(spacing: 0) {
+                handColumn
+                ScrollView(.horizontal) {
+                    playerColumns()
+                }
+                .scrollIndicators(.visible)
+            }
         }
-        .scrollIndicators(.visible)
+        .background(Color.grammySurface)
+        .clipShape(.rect(cornerRadius: 10))
+        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary).allowsHitTesting(false) }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var handColumn: some View {
+        VStack(spacing: 0) {
+            handCell(height: headerHeight) { Text("Hand").font(.subheadline.bold()) }
+                .background(bandColor)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(card.hands) { hand in
+                handNumberCell(hand)
+                    .background(hand.number == currentHand ? currentColor : .clear)
+            }
+            handCell(height: totalHeight) { Text("Total").font(.subheadline.bold()) }
+                .background(bandColor)
+        }
+    }
+
+    private func handNumberCell(_ hand: GameplayScorecard.Hand) -> some View {
+        let label = handCell(height: height(for: hand)) {
+            VStack(spacing: 1) {
+                Text(hand.number, format: .number).font(.subheadline.monospacedDigit().weight(.semibold))
+                if hand.number == currentHand {
+                    Text("Current").font(.caption2.weight(.semibold))
+                }
+            }
+            .foregroundStyle(hand.number == currentHand ? Color.grammyPurple : Color.primary)
+        }
+        return Group {
+            if let target = target(for: hand), let editHand {
+                Button { editHand(target) } label: {
+                    label
+                        .overlay(alignment: .trailing) {
+                            Image(systemName: "pencil")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.grammyPurple)
+                                .frame(width: pencilSize, height: pencilSize)
+                                .background(Color.grammyLavender, in: Circle())
+                                .padding(.trailing, 4)
+                                .accessibilityHidden(true)
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Edit scores for round \(target.round), hand \(target.hand)")
+            } else {
+                label
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(hand.number == currentHand ? "Hand \(hand.number), current hand" : "Hand \(hand.number)")
+            }
+        }
+    }
+
+    private func playerColumns(expanded: Bool = false) -> some View {
+        Grid(horizontalSpacing: 0, verticalSpacing: 0) {
+            GridRow {
+                ForEach(card.columns) { column in
+                    cell(height: headerHeight) {
+                        Text(column.name)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                            .frame(minWidth: nameColumnWidth, maxWidth: expanded ? .infinity : nameColumnWidth)
+                            .accessibilityLabel(column.name)
+                    }
+                }
+            }
+            .background(bandColor)
+            .accessibilityAddTraits(.isHeader)
+
+            ForEach(card.hands) { hand in
+                let target = target(for: hand)
+                GridRow {
+                    ForEach(card.columns) { column in
+                        let score = hand.scores[column.id]
+                        cell(height: height(for: hand)) {
+                            Text(score.map(String.init) ?? "—")
+                                .font(.body.monospacedDigit())
+                                .foregroundStyle(.primary.opacity(score == nil ? 0.62 : 1))
+                                .accessibilityLabel(scoreLabel(name: column.name, hand: hand.number))
+                                .accessibilityValue(score.map(String.init) ?? "Unplayed")
+                        }
+                        .contentShape(Rectangle())
+                        .gesture(TapGesture().onEnded {
+                            if let target { editHand?(target) }
+                        }, isEnabled: target != nil)
+                    }
+                }
+                .background(hand.number == currentHand ? currentColor : .clear)
+            }
+
+            GridRow {
+                ForEach(card.columns) { column in
+                    cell(height: totalHeight) {
+                        HStack(spacing: 4) {
+                            if column.isLeader {
+                                crown
+                            }
+                            Text(column.total).font(.body.monospacedDigit().bold())
+                            if column.isLeader {
+                                crown.hidden()
+                            }
+                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("\(column.name), round total")
+                        .accessibilityValue(column.isLeader ? "\(column.total), leader" : column.total)
+                    }
+                }
+            }
+            .background(bandColor)
+        }
+    }
+
+    private var bandColor: Color { Color.grammyLavender.opacity(0.65) }
+    private var currentColor: Color { Color.grammyLavender.opacity(0.55) }
+
+    private func height(for hand: GameplayScorecard.Hand) -> CGFloat {
+        let height = hand.number == currentHand ? currentRowHeight : rowHeight
+        return hand.isRecorded && editHand != nil ? max(44, height) : height
+    }
+
+    private func target(for hand: GameplayScorecard.Hand) -> ScoresheetHandTarget? {
+        guard editHand != nil, hand.isRecorded, let roundNumber else { return nil }
+        return ScoresheetHandTarget(round: roundNumber, hand: hand.number)
+    }
+
+    private func scoreLabel(name: String, hand: Int) -> String {
+        if let roundNumber { return "Round \(roundNumber), hand \(hand), \(name)" }
+        return "Hand \(hand), \(name)"
     }
 
     private var crown: some View {
@@ -165,13 +261,26 @@ struct GameplayScoreMatrix: View {
             .accessibilityHidden(true)
     }
 
+    private func handCell<Content: View>(height: CGFloat, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .fixedSize()
+            .frame(width: handColumnWidth, height: height)
+            .modifier(ScoreGridDividers())
+    }
+
     private func cell<Content: View>(height: CGFloat, @ViewBuilder content: () -> Content) -> some View {
         content()
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(minHeight: height)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .modifier(ScoreGridDividers())
+    }
+}
+
+private struct ScoreGridDividers: ViewModifier {
+    func body(content: Content) -> some View {
+        content
             .overlay(alignment: .bottom) { Rectangle().fill(.quaternary).frame(height: 0.5) }
             .overlay(alignment: .trailing) { Rectangle().fill(.quaternary).frame(width: 0.5) }
     }

@@ -101,8 +101,57 @@ enum GameRules {
                 scores[participant.id].map { ScoreEntry(score: $0, participant: participant) }
             }
             round.levels = (round.levels ?? []) + [level]
+            if round.levels?.count == LevelDefinition.all.count { round.completedAt = .now }
         }
-        if round.levels?.count == LevelDefinition.all.count { round.completedAt = .now }
         try context.save()
+    }
+}
+
+struct PersonalScoreTarget: Identifiable, Hashable {
+    enum Purpose {
+        case enter, activeCorrection, completedCorrection
+    }
+
+    let id = UUID()
+    let round: GameRound
+    let hand: Int
+    let purpose: Purpose
+    let originalValues: [UUID: String]
+    private let recordedHandID: UUID?
+
+    init(round: GameRound, hand: Int, purpose: Purpose) {
+        self.round = round
+        self.hand = hand
+        self.purpose = purpose
+        let level = round.sortedLevels.first { $0.levelNumber == hand }
+        recordedHandID = level?.id
+        originalValues = Self.values(for: level)
+    }
+
+    var isCorrection: Bool { purpose != .enter }
+
+    var isAvailable: Bool {
+        guard !round.isDeleted, let game = round.game, !game.isDeleted,
+              game.sortedRounds.contains(where: { $0.id == round.id }),
+              LevelDefinition.all.contains(where: { $0.number == hand }) else { return false }
+        let level = round.sortedLevels.first { $0.levelNumber == hand }
+        switch purpose {
+        case .enter:
+            return !game.isComplete && !round.isComplete && game.sortedRounds.last?.id == round.id &&
+                level == nil && hand == (round.levels?.count ?? 0) + 1
+        case .activeCorrection, .completedCorrection:
+            return game.isComplete == (purpose == .completedCorrection) && recordedHandID != nil &&
+                level?.id == recordedHandID && Self.values(for: level) == originalValues
+        }
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+
+    func hash(into hasher: inout Hasher) { hasher.combine(id) }
+
+    private static func values(for level: LevelResult?) -> [UUID: String] {
+        Dictionary((level?.entries ?? []).compactMap { entry in
+            entry.participant.map { ($0.id, String(entry.score)) }
+        }, uniquingKeysWith: { _, latest in latest })
     }
 }

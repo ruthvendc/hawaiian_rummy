@@ -6,9 +6,11 @@ import SwiftData
 struct GroupGameChecks {
     static func main() async throws {
         try personalScoresheet()
+        try personalHandCorrections()
         try scoresheetRoundSelection()
         try await identityAndLifecycle()
         try await scoringSession()
+        try await directGroupCorrections()
         try await scoringProgression()
         try await offlineJournal()
         try await syncReplayAndRecovery()
@@ -83,6 +85,62 @@ struct GroupGameChecks {
         selection.select(3, current: 3)
         try check(selection.displayedRound(current: 25, available: Array(1...25)) == 25,
                   "Selecting the active round follows future progression without a fixed round limit")
+    }
+
+    private static func personalHandCorrections() throws {
+        let schema = Schema([Game.self, GameRound.self, PlayerProfile.self, RoundParticipant.self,
+                             LevelResult.self, ScoreEntry.self])
+        let container = try ModelContainer(for: schema, configurations: .init(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        let context = container.mainContext
+        let players = ["Wendy", "David"].map { PlayerProfile(name: $0) }
+        let game = Game(title: "Disposable Corrections", players: players)
+        context.insert(game)
+        let earlier = GameRules.createRound(in: game)
+
+        func save(_ scores: [Int], in round: GameRound, hand: Int) throws {
+            try GameRules.save(scores: Dictionary(uniqueKeysWithValues: zip(round.orderedParticipants.map(\.id), scores)),
+                               for: hand, in: round, context: context)
+        }
+
+        for hand in LevelDefinition.all { try save([1, 2], in: earlier, hand: hand.number) }
+        let earlierCompletedAt = earlier.completedAt
+        let current = GameRules.createRound(in: game)
+        try save([5, 4], in: current, hand: 1)
+        try save([3, 1], in: current, hand: 2)
+        let next = PersonalScoreTarget(round: current, hand: 3, purpose: .enter)
+        let unplayed = PersonalScoreTarget(round: current, hand: 3, purpose: .activeCorrection)
+        let latest = PersonalScoreTarget(round: current, hand: 2, purpose: .activeCorrection)
+        let oldest = PersonalScoreTarget(round: current, hand: 1, purpose: .activeCorrection)
+        let historical = PersonalScoreTarget(round: earlier, hand: 2, purpose: .activeCorrection)
+        let laterHandID = current.sortedLevels.last?.id
+        try check(next.isAvailable && !unplayed.isAvailable && latest.isAvailable && oldest.isAvailable && historical.isAvailable,
+                  "Only recorded hands are offered for correction, including older and earlier-round hands")
+
+        var cancelledDraft = oldest.originalValues
+        cancelledDraft[current.orderedParticipants[0].id] = "99"
+        try check(cancelledDraft != oldest.originalValues && oldest.isAvailable &&
+                  GameplayScorecard(personal: current).columns.map(\.total) == ["8", "5"],
+                  "Discarding a correction draft leaves the original scores and totals intact")
+        try save([0, 2], in: latest.round, hand: latest.hand)
+        try save([1, 4], in: oldest.round, hand: oldest.hand)
+        try save([4, 0], in: historical.round, hand: historical.hand)
+        let currentCard = GameplayScorecard(personal: current)
+        try check(current.sortedLevels.map(\.levelNumber) == [1, 2] && current.sortedLevels.last?.id == laterHandID &&
+                  currentCard.hands[1].scores[current.orderedParticipants[0].id] == 0 && next.isAvailable &&
+                  !latest.isAvailable && earlier.completedAt == earlierCompletedAt && game.sortedRounds.count == 2,
+                  "Corrections preserve round completion and progression and stale correction forms cannot overwrite changes")
+        try check(currentCard.columns.map(\.total) == ["1", "6"] &&
+                  GameplayScorecard(personal: earlier).columns.map(\.total) == ["10", "12"] &&
+                  GameplayStanding.personalOverall(game).map(\.total) == ["11", "18"],
+                  "Historical corrections update the selected round and overall standings")
+        game.completedAt = .now
+        let completed = PersonalScoreTarget(round: earlier, hand: 1, purpose: .completedCorrection)
+        try check(completed.isAvailable && !next.isAvailable && !historical.isAvailable,
+                  "Completed games keep their existing correction path and close the active score editor")
+        try save([2, 2], in: completed.round, hand: completed.hand)
+        try check(game.isComplete && earlier.completedAt == earlierCompletedAt &&
+                  GameplayStanding.personalOverall(game).map(\.total) == ["12", "18"],
+                  "A completed personal game can still correct a recorded hand")
     }
 
     private static func identityAndLifecycle() async throws {
@@ -248,6 +306,54 @@ struct GroupGameChecks {
                   fixture.transport.commits == 3, "Live revocation removes the opened game and prevents submission")
         try check(try local.load()?.operations.first?.state == .needsReview && local.load()?.canResume == false,
                   "A rejected score survives revocation without making the game resumable")
+    }
+
+    private static func directGroupCorrections() async throws {
+        let fixture = Fixture()
+        let games = fixture.games(.editor, account: "member")
+        let create = fixture.creation()
+        _ = try await games.perform(create)
+        var snapshot = try await games.load(create.gameID)
+        for hand in 1...2 {
+            _ = try await games.perform(change(snapshot, .saveHand(round: 1, hand: scored(hand, points: hand, snapshot))))
+            snapshot = try await games.load(create.gameID)
+        }
+
+        let store = try temporaryJournalDirectory()
+        defer { try? FileManager.default.removeItem(at: store) }
+        let local = try journalGame(in: store, fixture: fixture, gameID: create.gameID)
+        let scorekeeper = try await games.authorize()
+        let reader = GroupRosterAccess(role: .reader, groupID: fixture.id, account: "member")
+        var access = scorekeeper
+        let scoring = GroupGameScoring(hasGroup: { true }, load: {
+            .init(game: try await games.load(create.gameID), access: access, scorekeeperName: "Member")
+        }, perform: games.perform, journal: { local }, receipt: games.receipt(for:))
+        scoring.online = true
+        await scoring.refresh()
+        scoring.beginCorrection(round: 1, hand: 3)
+        try check(scoring.draft == nil, "Unrecorded hands cannot start a correction")
+        scoring.beginCorrection(round: 1, hand: 1)
+        let correction = try require(scoring.draft, "The older hand should open for the scorekeeper")
+        try check(correction.isCorrection && correction.hand == 1 && correction.originalValues.values.sorted() == ["1", "1"],
+                  "The older-hand editor shows only the selected hand's saved scores")
+        for id in fixture.playerIDs { scoring.updateScore(for: id, value: "4", draftID: correction.id) }
+        await scoring.saveDraft(draftID: correction.id)
+        let corrected = try await games.load(create.gameID)
+        try check(corrected.rounds[0].hands == [scored(1, points: 4, snapshot), scored(2, points: 2, snapshot)],
+                  "An authorized correction updates only the selected older hand in the current round")
+        await scoring.refresh()
+        scoring.beginCorrection(round: 1, hand: 2)
+        let nowReadOnly = try require(scoring.draft, "The recorded hand should open before the role changes")
+        for id in fixture.playerIDs { scoring.updateScore(for: id, value: "9", draftID: nowReadOnly.id) }
+        access = reader
+        await scoring.refresh()
+        await scoring.saveDraft(draftID: nowReadOnly.id)
+        scoring.closeDraft(draftID: nowReadOnly.id)
+        scoring.beginCorrection(round: 1, hand: 2)
+        let afterDenial = try await games.load(create.gameID)
+        try check(!scoring.canBeginCorrection && scoring.draft == nil && afterDenial == corrected &&
+                  local.load()?.operations.isEmpty == true,
+                  "Losing scoring authority blocks the open correction and subsequent attempts without queuing a write")
     }
 
     private static func staleAndFailedWrites() async throws {
@@ -459,6 +565,8 @@ struct GroupGameChecks {
         try check(resumed.detail?.game.header.completedAt != nil && !resumed.canScore && resumed.canRetry &&
                   resumed.pending?.id == pending.id && fixture.transport.commits == 10,
                   "A completed shared snapshot preserves an interrupted completion request for explicit confirmation")
+        resumed.beginCorrection(round: 1, hand: 1)
+        try check(!resumed.canBeginCorrection && resumed.draft == nil, "Completed group games cannot open a correction")
         await resumed.retry()
         try check(try resumed.pending == nil && reopened.load()?.operations.isEmpty == true && fixture.transport.commits == 10,
                   "Retry after restart confirms the completion receipt without completing twice")
@@ -542,13 +650,32 @@ struct GroupGameChecks {
             guard let nextRoundVersion = scoring.editVersion else { throw Failure("No round edit version") }
             await scoring.advance(from: nextRoundVersion)
             await scoring.advance(from: nextRoundVersion)
-            enter(scoring, round: 1, hand: 1, points: 6)
-            await scoring.saveDraft()
+            scoring.journalDidChange()
+            enter(scoring, round: 2, hand: 1, points: 88)
+            let active = try require(scoring.draft, "The active draft should have unsaved scores")
+            scoring.beginCorrection(round: 1, hand: 1)
+            let cancelled = try require(scoring.draft, "Open the earlier-round correction")
+            scoring.closeDraft(draftID: cancelled.id)
+            try check(cancelled.isCorrection && scoring.draft?.id == active.id && scoring.draft?.values == active.values,
+                      "Cancelling an earlier-round correction returns to the original offline draft")
+            scoring.beginCorrection(round: 1, hand: 1)
+            let correction = try require(scoring.draft, "Reopen the previous-round correction")
+            await scoring.saveDraft(draftID: active.id)
+            for id in fixture.playerIDs {
+                scoring.updateScore(for: id, value: "99", draftID: active.id)
+                scoring.updateScore(for: id, value: "6", draftID: correction.id)
+            }
+            await scoring.saveDraft(draftID: correction.id)
+            await scoring.saveDraft(draftID: active.id)
+            try check(scoring.draft?.id == active.id && scoring.draft?.values == active.values && scoring.draftNeedsReview &&
+                      local.load()?.operations.count == 9,
+                      "Only the earlier-round correction is saved and the restored active draft still requires version review")
 
             scoring.online = true
             await scoring.refresh()
-            enter(scoring, round: 2, hand: 1, points: 4)
-            await scoring.saveDraft()
+            scoring.reviewDraft(draftID: active.id)
+            for id in fixture.playerIDs { scoring.updateScore(for: id, value: "4", draftID: active.id) }
+            await scoring.saveDraft(draftID: active.id)
             try check(uploads.isEmpty && scoring.detail?.game.rounds.map(\.hands.count) == [7, 1],
                       "Refreshing the same CloudKit version preserves pending scores and a new online save joins the queue")
             guard let projected = scoring.detail?.game else { throw Failure("No authorized projected scoresheet") }
@@ -624,7 +751,7 @@ struct GroupGameChecks {
         defer { sample.cleanup() }
         let journal = try sample.open()
         let actions = (1...7).map { GroupGameOperation.Action.saveHand(round: 1, hand: scored($0, points: 3, sample.base)) } +
-            [.saveHand(round: 1, hand: scored(1, points: 9, sample.base)), .startNextRound,
+            [.startNextRound, .saveHand(round: 1, hand: scored(1, points: 9, sample.base)),
              .saveHand(round: 2, hand: scored(1, points: 4, sample.base)), .complete]
         let old = try sample.queue(actions, in: journal)
         let v1Payload = try JSONEncoder().encode(old)
@@ -682,7 +809,7 @@ struct GroupGameChecks {
                   sent.map(\.id) == old.operations.map(\.request.id) && sent.map(\.action) == actions &&
                   sample.fixture.transport.commits == actions.count + 1 &&
                   fingerprint == sample.fixture.transport.records[sample.member.receiptID(for: frozen.request)]?.record["fingerprint"] as? String,
-                  "Ordered replay keeps exact payloads and UUIDs through correction, round advance, and completion")
+                  "Ordered replay keeps exact payloads and UUIDs through round advance, earlier-round correction, and completion")
     }
 
     private static func syncReservationAndThrottling() async throws {

@@ -12,6 +12,7 @@ struct PersonalDeletionChecks {
         try checks.migrateAndDeleteWithoutGames()
         try checks.individualDeletion()
         try checks.bulkDeletionAndRecords()
+        try checks.completedCorrectionUpdatesRecords()
         try checks.changedConfirmationAndFailedSave()
         try checks.syncRecovery()
     }
@@ -25,6 +26,62 @@ struct PersonalDeletionChecks {
 
     private func makeStore() throws -> ModelContainer {
         try ModelContainer(for: schema(), configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+    }
+
+    private func completedCorrectionUpdatesRecords() throws {
+        let store = try makeStore()
+        let context = store.mainContext
+        let players = ["Wendy", "David"].map { PlayerProfile(name: $0) }
+        let game = Game(title: "Completed Scoresheet", players: players)
+        context.insert(game)
+        let first = GameRules.createRound(in: game)
+        for round in [first, GameRules.createRound(in: game)] {
+            let points = round.number == 1 ? [1, 2] : [4, 5]
+            let scores = Dictionary(uniqueKeysWithValues: zip(round.orderedParticipants.map(\.id), points))
+            for hand in LevelDefinition.all {
+                try GameRules.save(scores: scores, for: hand.number, in: round, context: context)
+            }
+        }
+        game.completedAt = .now
+        players[0].name = "Wendy Renamed"
+        try context.save()
+        let gameCompletedAt = game.completedAt
+        let rounds = game.sortedRounds
+        let participants = rounds.map { $0.orderedParticipants.map(\.id) }
+        let timestamps = rounds.map(\.completedAt)
+        let handIDs = rounds.map { $0.sortedLevels.map(\.id) }
+        let unchangedScores = try fetch(ScoreEntry.self, in: store).filter { $0.level?.id != handIDs.first?.first }
+        let expectedScores = Dictionary(uniqueKeysWithValues: unchangedScores.map { ($0.id, $0.score) })
+        let before = try records(in: store)
+        try check(before.gameWinCounts == [players[0].id: 1], "The original completed game contributes its winner to Records")
+
+        let correction = PersonalScoreTarget(round: first, hand: 1, purpose: .completedCorrection)
+        try check(correction.isAvailable, "An earlier completed hand is eligible for correction")
+        let scores = Dictionary(uniqueKeysWithValues: zip(first.orderedParticipants.map(\.id), [25, 2]))
+        try GameRules.save(scores: scores, for: correction.hand, in: correction.round, context: context)
+
+        let after = try records(in: store)
+        guard let saved = after.completedGames.first else { throw Failure(message: "Completed game disappeared") }
+        try check(saved.id == game.id && saved.completedAt == gameCompletedAt &&
+                  saved.sortedRounds.map(\.id) == rounds.map(\.id) && saved.sortedRounds.map(\.completedAt) == timestamps &&
+                  saved.sortedRounds.map { $0.orderedParticipants.map(\.id) } == participants &&
+                  saved.sortedRounds.first?.orderedParticipants.map(\.displayName) == ["Wendy", "David"] &&
+                  Set(saved.players?.map(\.id) ?? []) == Set(players.map(\.id)),
+                  "A completed correction preserves game and round identities, timestamps, players, and historical names")
+        let savedScores = try fetch(ScoreEntry.self, in: store)
+        let remainingScores = Dictionary(uniqueKeysWithValues: savedScores.filter {
+            $0.level?.id != handIDs.first?.first
+        }.map { ($0.id, $0.score) })
+        try check(saved.sortedRounds.map { $0.sortedLevels.map(\.id) } == handIDs &&
+                  savedScores.count == 2 * LevelDefinition.all.count * players.count && remainingScores == expectedScores,
+                  "A correction retains every unrelated score and recorded hand")
+        try check(GameRules.gameStandings(for: saved).map { $0.1 } == [49, 59] &&
+                  after.gameWinCounts == [players[1].id: 1] && after.gameWinsRecord.holders == ["David"] &&
+                  after.bestSingleRoundRecord == RecordResult(holders: ["David"], detail: "14 points") &&
+                  after.rows.first(where: { $0.player.id == players[0].id }).map {
+                      $0.total == 59 && $0.average == 29.5 && $0.bestRound == 28 && $0.roundWins == 1
+                  } == true,
+                  "Corrected round totals update standings, the game winner, Records, and player statistics")
     }
 
     private mutating func migrateAndDeleteWithoutGames() throws {

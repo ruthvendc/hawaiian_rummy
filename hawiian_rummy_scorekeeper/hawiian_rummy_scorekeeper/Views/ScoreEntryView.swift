@@ -2,39 +2,73 @@ import SwiftUI
 import SwiftData
 
 struct ScoreEntryView: View {
+    let target: PersonalScoreTarget
+    @State private var correction: PersonalScoreTarget?
+
+    var body: some View {
+        NavigationStack {
+            PersonalScoreEditor(target: target, editHand: { correction = $0 })
+                .navigationDestination(item: $correction) { selected in
+                    PersonalScoreEditor(target: selected, returnTo: ScoresheetHandTarget(round: target.round.number, hand: target.hand))
+                        .navigationBarBackButtonHidden()
+                }
+        }
+        .interactiveDismissDisabled(correction != nil)
+    }
+}
+
+private struct PersonalScoreEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
-    let round: GameRound
-    let levelNumber: Int
-    @State private var values: [UUID: String] = [:]
+    @Environment(\.personalDeletionTargets) private var deletionTargets
+    let target: PersonalScoreTarget
+    var returnTo: ScoresheetHandTarget?
+    let editHand: ((PersonalScoreTarget) -> Void)?
+    @State private var values: [UUID: String]
     @State private var showingSaveError = false
 
-    private var isEditingExistingLevel: Bool { (round.levels ?? []).contains { $0.levelNumber == levelNumber } }
+    init(target: PersonalScoreTarget, returnTo: ScoresheetHandTarget? = nil, editHand: ((PersonalScoreTarget) -> Void)? = nil) {
+        self.target = target
+        self.returnTo = returnTo
+        self.editHand = editHand
+        _values = State(initialValue: target.originalValues)
+    }
+
+    private var round: GameRound { target.round }
+    private var canEdit: Bool {
+        target.isAvailable && round.game.map { !deletionTargets.games.contains($0.id) } == true
+    }
+
     private var parsedScores: [UUID: Int]? {
         GameRules.parsedScores(for: round.orderedParticipants.map(\.id), values: values)
     }
 
     var body: some View {
-        NavigationStack {
-            GameplayScoreForm(round: round.number, hand: levelNumber, isCorrection: isEditingExistingLevel,
-                              canSave: parsedScores != nil, cancel: { dismiss() }, save: saveScores) {
+        GameplayScoreForm(round: round.number, hand: target.hand, isCorrection: target.isCorrection,
+                          canSave: canEdit && parsedScores != nil, returnTo: returnTo,
+                          cancel: { dismiss() }, save: saveScores) {
+            if !canEdit {
+                Section {
+                    Label("This hand changed or is no longer available. Close this form to see the latest scores.",
+                          systemImage: "exclamationmark.circle")
+                }
+            } else {
                 Section("Scores") {
                     ForEach(round.orderedParticipants) { participant in
                         PlayerScoreField(name: participant.displayName, score: scoreBinding(for: participant))
                     }
                 }
-                if !isEditingExistingLevel {
+                if !target.isCorrection {
                     Section {
-                        PersonalGameplayScoresheet(round: round, currentHand: levelNumber)
+                        PersonalGameplayScoresheet(round: round, currentHand: target.hand, editHand: editHand)
                     }
                 }
             }
-            .onAppear(perform: populateExistingScores)
-            .alert("Couldn't save scores", isPresented: $showingSaveError) {
-                Button("OK", role: .cancel) { }
-            } message: {
-                Text("Your entries are still here. Please try saving again.")
-            }
+        }
+        .alert("Couldn't save scores", isPresented: $showingSaveError) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text("Your entries are still here. Please try saving again.")
         }
     }
 
@@ -42,19 +76,10 @@ struct ScoreEntryView: View {
         Binding(get: { values[participant.id, default: ""] }, set: { values[participant.id] = $0 })
     }
 
-    private func populateExistingScores() {
-        guard let level = round.levels?.first(where: { $0.levelNumber == levelNumber }) else { return }
-        for entry in level.entries ?? [] {
-            if let participant = entry.participant {
-                values[participant.id] = String(entry.score)
-            }
-        }
-    }
-
     private func saveScores() {
-        guard let parsedScores else { return }
+        guard canEdit, let parsedScores else { return }
         do {
-            try GameRules.save(scores: parsedScores, for: levelNumber, in: round, context: context)
+            try GameRules.save(scores: parsedScores, for: target.hand, in: round, context: context)
             dismiss()
         } catch {
             context.rollback()
@@ -69,6 +94,7 @@ struct GameplayScoreForm<Content: View>: View {
     let isCorrection: Bool
     let canSave: Bool
     var canCancel = true
+    var returnTo: ScoresheetHandTarget?
     let cancel: () -> Void
     let save: () -> Void
     @ViewBuilder let content: Content
@@ -80,6 +106,12 @@ struct GameplayScoreForm<Content: View>: View {
                                  definition: LevelDefinition.definition(for: hand), compact: true)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
+            }
+            if let returnTo {
+                Section {
+                    Text("Your entries for Round \(returnTo.round), Hand \(returnTo.hand) will be there when you return.")
+                        .font(.subheadline)
+                }
             }
             content
         }
@@ -120,10 +152,20 @@ struct PlayerScoreField: View {
 struct PersonalGameplayScoresheet: View {
     let round: GameRound
     let currentHand: Int?
+    var editHand: ((PersonalScoreTarget) -> Void)?
+    @State private var selection = ScoresheetRoundSelection()
 
     var body: some View {
         let rounds = round.game?.sortedRounds ?? [round]
-        GameplayScoresheet(currentRound: round.number, currentHand: currentHand, roundNumbers: rounds.map(\.number)) { number in
+        let action: ((ScoresheetHandTarget) -> Void)? = editHand.map { editHand in
+            { target in
+                guard let selectedRound = rounds.first(where: { $0.number == target.round }) else { return }
+                let selected = PersonalScoreTarget(round: selectedRound, hand: target.hand, purpose: .activeCorrection)
+                if selected.isAvailable { editHand(selected) }
+            }
+        }
+        GameplayScoresheet(currentRound: round.number, currentHand: currentHand, roundNumbers: rounds.map(\.number),
+                            selection: $selection, editHand: action) { number in
             rounds.first { $0.number == number }.map { GameplayScorecard(personal: $0) }
         }
     }
