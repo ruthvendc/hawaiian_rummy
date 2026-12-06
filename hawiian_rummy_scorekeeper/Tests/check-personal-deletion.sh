@@ -10,6 +10,7 @@ xcrun --sdk macosx swiftc -default-isolation MainActor \
     -target "$(uname -m)-apple-macosx26.0" \
     "$source_dir/Models/GameModels.swift" \
     "$source_dir/Services/GameRules.swift" \
+    "$source_dir/Services/RecordsStatistics.swift" \
     "$source_dir/Services/LifetimeRecords.swift" \
     "$source_dir/Services/PersonalHistoryDeletion.swift" \
     "$project_dir/Tests/PersonalDeletionChecks.swift" \

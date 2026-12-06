@@ -183,12 +183,12 @@ struct PersonalDeletionChecks {
                   wendyRow?.rounds == 9 && wendyRow?.roundWins == 5 && wendyRow?.total == 47 &&
                   wendyRow?.average == 47.0 / 9.0 && wendyRow?.bestRound == 3,
                   "Recalculate cumulative rounds, wins, totals, averages and best rounds for remaining players")
-        try check(after.gameWinsRecord == RecordResult(holders: ["Wendy"], detail: "1 game wins") &&
+        try check(after.gameWinsRecord == RecordResult(holders: ["Wendy"], detail: "1 game win") &&
                   after.roundWinsRecord == RecordResult(holders: ["Wendy"], detail: "5 round wins") &&
                   after.bestAverageRecord == RecordResult(detail: "No one qualifies yet") &&
                   after.bestSingleRoundRecord == RecordResult(holders: ["David", "Wendy"], detail: "3 points") &&
                   after.mostRoundsRecord == RecordResult(holders: ["David", "Wendy"], detail: "9 rounds") &&
-                  after.longestStreakRecord == RecordResult(holders: ["David", "Wendy"], detail: "1 rounds in a row") &&
+                  after.longestStreakRecord == RecordResult(holders: ["David", "Wendy"], detail: "1 round in a row") &&
                   after.levelSevenRecord == RecordResult(holders: ["David", "Wendy"], detail: "3 points"),
                   "Recalculate every displayed record, including changed leaders, ties and eligibility")
 

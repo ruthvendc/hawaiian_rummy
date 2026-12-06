@@ -13,26 +13,29 @@ struct LifetimeLeaderboardView: View {
     }
 
     var body: some View {
+        let records = records
+        let statistics = records.statistics
         NavigationStack {
             List {
                 Section {
                     SectionIntroCard(
                         title: "Family Records",
-                        subtitle: "\(records.completedGameCount) completed games · \(records.completedRoundCount) completed rounds",
+                        subtitle: RecordsFormatting.summary(games: statistics.completedGameCount,
+                                                            rounds: statistics.completedRoundCount),
                         icon: "trophy.fill"
                     )
                     .listRowBackground(Color.clear)
                 }
                 Section("Competitive Records") {
-                    RecordRow(title: "Most Game Wins", value: records.gameWinsRecord)
-                    RecordRow(title: "Most Round Wins", value: records.roundWinsRecord)
-                    RecordRow(title: "Best Average Round", value: records.bestAverageRecord, note: "Requires at least 10 completed rounds")
-                    RecordRow(title: "Best Single Round", value: records.bestSingleRoundRecord)
+                    RecordRow(title: "Most Game Wins", value: records.record(.gameWins, in: statistics))
+                    RecordRow(title: "Most Round Wins", value: records.record(.roundWins, in: statistics))
+                    RecordRow(title: "Best Average Round", value: records.record(.bestAverage, in: statistics), note: "Requires at least 10 completed rounds")
+                    RecordRow(title: "Best Single Round", value: records.record(.bestSingleRound, in: statistics))
                 }
                 Section("Family Moments") {
-                    RecordRow(title: "Most Rounds Played", value: records.mostRoundsRecord)
-                    RecordRow(title: "Longest Winning Streak", value: records.longestStreakRecord)
-                    RecordRow(title: "Level 7 Record", value: records.levelSevenRecord, note: "The wheat from the chaff")
+                    RecordRow(title: "Most Rounds Played", value: records.record(.mostRounds, in: statistics))
+                    RecordRow(title: "Longest Winning Streak", value: records.record(.longestStreak, in: statistics))
+                    RecordRow(title: "Level 7 Record", value: records.record(.levelSeven, in: statistics), note: "The wheat from the chaff")
                 }
             }
             .scrollContentBackground(.hidden)
