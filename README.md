@@ -39,9 +39,10 @@ All scores are non-negative whole numbers. Lower cumulative scores are better. T
 
 Hawaiian Rummy Scorekeeper is local-first.
 
-- Game, score, and player data stay on the device using SwiftData.
-- The app has no account system, backend, analytics, ads, or cloud synchronization.
-- Deleting a game removes its associated rounds and scores from the local records.
+- Personal games, scores, and players use SwiftData on the device and sync through the player's private iCloud database.
+- Groups uses Apple CloudKit to share group rosters, games, and scores with approved members.
+- The app has no separate account system, developer-operated backend, analytics, or advertising.
+- Deleting a personal game removes its associated rounds and scores from the local records.
 
 ## Requirements
 
@@ -54,6 +55,39 @@ Hawaiian Rummy Scorekeeper is local-first.
 2. Open `hawiian_rummy_scorekeeper/hawiian_rummy_scorekeeper.xcodeproj` in Xcode.
 3. Select an iPhone simulator or connected iPhone.
 4. Press **Run** (`⌘R`).
+
+## Groups CloudKit Configuration
+
+### Development completed
+
+The app owner configured the marker below in CloudKit Console and reported that the immediate Development acceptance check passed on his physical iPhone using the implementation from commit `68f8bdfe4684482cccf5f79f7f5696a355318bc2`.
+
+| Setting | Development value |
+| --- | --- |
+| Container | `iCloud.com.davidruthven.hawiian-rummy-scorekeeper` |
+| Environment | Development |
+| Database | Public |
+| Zone | `_defaultZone` |
+| Record type | `GroupV1` |
+| Record name | `HawaiianRummy-Groups-Environment-v1` |
+| String field `name` | `Development` |
+
+Public `GroupV1` permissions are Read only for `_world`. Create, Read, and Write are ungranted for `_icloud` and `_creator`. All other record-type permissions were left unchanged. Manage the marker through CloudKit Console. These grants apply to the public marker. Real groups use separate records in private and shared zones. [Apple CloudKit schema permissions](https://developer.apple.com/documentation/cloudkit/integrating-a-text-based-schema-into-your-workflow)
+
+Groups verifies the environment selected by the signed app before opening its local groups data or starting replay. Each new or re-signed executable needs one successful online verification. Personal scoring remains available when Groups verification is unavailable. Production uses separate storage for its group cache, invitations, membership denials, and scoring journal.
+
+### Test devices and fixtures
+
+The app owner's wife's iPad is no longer available for development testing. Use his iPhone and Xcode simulator for routine UI testing. Final Production acceptance across two iCloud accounts requires a suitable second physical device or a TestFlight participant using a separate account.
+
+Use disposable Groups data for new tests. Preserve the original `Game-Verification-3B1` conflict from November 28, 2026 at 12:52 PM, along with existing app installations and journals.
+
+### Production pending
+
+1. After approval, deploy the CloudKit schema to Production. Confirm public `GroupV1` has the same read-only client permissions as Development. Create the same marker in the Production Public database’s `_defaultZone` and set `name` to `Production`. Create it separately because schema deployment copies record types, fields, and indexes while Development records stay in Development. [Apple CloudKit schema deployment](https://developer.apple.com/documentation/cloudkit/deploying-an-icloud-container-s-schema)
+2. Refresh the App Store distribution profile to authorize `InProcessShareAccessRequests`. Verify that the exported build carries that value and the signed `com.apple.developer.icloud-container-environment` entitlement is `Production` for the existing container.
+3. After upload approval, run one TestFlight acceptance session. Confirm an in-place upgrade preserves existing personal history and can save a new personal score. Use a disposable Production group to verify invitation delivery on cold launch and while the app is running, then save one shared hand offline and confirm it syncs to both accounts after reconnecting.
+4. Before App Store submission, reconcile the [repository privacy policy](hawiian_rummy_scorekeeper/privacy/PRIVACY.md) and App Store Connect privacy answers with personal iCloud sync and Groups sharing. [Apple App Store privacy details](https://developer.apple.com/app-store/app-privacy-details/)
 
 ## Project Structure
 
