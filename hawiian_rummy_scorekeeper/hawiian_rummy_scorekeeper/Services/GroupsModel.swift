@@ -1122,11 +1122,12 @@ final class GroupsModel {
         isRequested: @escaping @MainActor () -> Bool
     ) async throws -> GroupGameJournal.Entry? {
         let scope = reviewed.scope
-        return try await gameSync.withResolution(scope) {
+        let result: GroupGameJournal.Entry? = try await gameSync.withResolution(scope) {
             guard gameResolutionContext(for: scope) == context, isRequested(), !Task.isCancelled else {
                 throw GroupGameResolutionError.stale
             }
-            guard action != .unavailable, try GroupGameReviewInspection(entry: reviewed).resolution == action,
+            let requiredEvidence: GroupGameReviewInspection.Resolution = action == .recover ? .discard : action
+            guard action != .unavailable, try GroupGameReviewInspection(entry: reviewed).resolution == requiredEvidence,
                   !context.review.gameUnavailable || action == .discard else { throw GroupGameResolutionError.ineligible }
             let journal = GroupGameJournal.Game(store: try openScoringJournal(), scope: scope)
             let reads = reads ?? gameResolutionReads(for: scope)
@@ -1138,8 +1139,17 @@ final class GroupsModel {
                 try requireCurrent()
                 if action == .discard {
                     try persistGameResolution { try journal.discard(expected) }
-                    gameSync.didDiscard(scope)
+                    gameSync.didResolveLocalChanges(scope)
                     return nil
+                }
+                if action == .recover {
+                    let live = try await GroupGameReviewModel.readAuthorized(load: reads.load, authorize: reads.authorize)
+                    try requireCurrent()
+                    let activated = try persistGameResolution {
+                        try journal.recover(expected, onto: live.game, access: live.access)
+                    }
+                    recordReplayMembershipVerification(scope.groupScope, namespace: scope.namespace)
+                    return activated
                 }
                 guard let head = expected.operations.first else { throw GroupGameResolutionError.ineligible }
                 if action == .checkReceipt {
@@ -1171,6 +1181,11 @@ final class GroupsModel {
                 return saved
             }
         }
+        if action == .recover {
+            gameSync.didResolveLocalChanges(scope)
+            requestGameSync()
+        }
+        return result
     }
 
     private func gameResolutionReads(for scope: GroupGameJournal.Scope) -> GameResolutionReads {

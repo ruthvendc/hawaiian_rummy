@@ -224,6 +224,25 @@ final class GroupGameJournal {
             }
         }
 
+        func recover(_ reviewed: Entry, onto snapshot: GroupGameSnapshot, access: GroupRosterAccess) throws -> Entry {
+            guard let saved = try store.update(scope, apply: { previous in
+                guard var entry = previous, entry == reviewed else { throw GroupGameResolutionError.stale }
+                if let issue = try GroupGameReviewInspection(entry: entry).recoveryIssue(with: snapshot, access: access, scope: scope) {
+                    throw issue
+                }
+                entry.confirmed = snapshot
+                entry.access = access
+                entry.isEligible = true
+                // The original requests are unfrozen. Ordinary replay will prepare them against each confirmed version.
+                for index in entry.operations.indices { entry.operations[index].state = .pendingSync }
+                entry.replayBlocked = nil
+                entry.retryNotBefore = nil
+                _ = try entry.scorecard()
+                return entry
+            }) else { throw GroupGameJournalError.invalidEntry }
+            return saved
+        }
+
         func acknowledge(_ receipt: GroupGameReceipt, reviewing reviewed: Entry? = nil) throws -> Entry? {
             try store.update(scope, changesScorecard: false) { previous in
                 guard var entry = previous, let head = entry.operations.first else {

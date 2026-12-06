@@ -3,10 +3,22 @@ import SwiftUI
 
 struct GroupGameReviewView: View {
     @State private var review: GroupGameReviewModel
-    @State private var discardConfirmation: GroupGameReviewModel.DiscardConfirmation?
-    @State private var confirmingDiscard = false
+    @State private var confirmation: Confirmation?
+    @State private var isConfirming = false
     @State private var resolutionTask: Task<Void, Never>?
     private let ownsReview: Bool
+
+    private enum Confirmation {
+        case recover(GroupGameReviewModel.Confirmation)
+        case discard(GroupGameReviewModel.Confirmation)
+
+        var title: String {
+            switch self {
+            case .recover: "Recover Local Changes?"
+            case .discard: "Discard Local Changes?"
+            }
+        }
+    }
 
     init(scope: GroupGameJournal.Scope, groups: GroupsModel) {
         _review = State(initialValue: GroupGameReviewModel(scope: scope, groups: groups))
@@ -86,27 +98,40 @@ struct GroupGameReviewView: View {
             }
         }
         .onChange(of: review.context) { _, _ in
-            confirmingDiscard = false
-            discardConfirmation = nil
+            isConfirming = false
+            confirmation = nil
         }
         .refreshable { await review.refresh() }
         .onDisappear {
             resolutionTask?.cancel()
             if ownsReview { review.close() } else { review.cancelResolution() }
         }
-        .alert("Discard Local Changes?", isPresented: $confirmingDiscard, presenting: discardConfirmation) { confirmation in
-            Button("Discard Changes", role: .destructive) {
-                discardConfirmation = nil
-                resolutionTask = Task { await review.discard(confirmation) }
+        .alert(confirmation?.title ?? "", isPresented: $isConfirming, presenting: confirmation) { action in
+            switch action {
+            case .recover(let reviewed):
+                Button("Recover Changes") {
+                    confirmation = nil
+                    resolutionTask = Task { await review.recover(reviewed) }
+                }
+            case .discard(let reviewed):
+                Button("Discard Changes", role: .destructive) {
+                    confirmation = nil
+                    resolutionTask = Task { await review.discard(reviewed) }
+                }
             }
-            Button("Cancel", role: .cancel) { discardConfirmation = nil }
-        } message: { confirmation in
-            if let count = confirmation.changeCount, count > 1 {
-                Text("Permanently remove all \(count) reviewed changes from this device? Scores already saved to the shared game will stay as they are. You can’t undo this.")
-            } else if confirmation.changeCount == 1 {
-                Text("Permanently remove the reviewed change from this device? Scores already saved to the shared game will stay as they are. You can’t undo this.")
-            } else {
-                Text("Permanently remove the retained local changes for this game from this device? Scores already saved to the shared game will stay as they are. You can’t undo this.")
+            Button("Cancel", role: .cancel) { confirmation = nil }
+        } message: { action in
+            switch action {
+            case .recover:
+                Text("Queue the reviewed changes to sync with the shared game? Your changes will stay on this device until they sync.")
+            case .discard(let reviewed):
+                if let count = reviewed.changeCount, count > 1 {
+                    Text("Permanently remove all \(count) reviewed changes from this device? Scores already saved to the shared game will stay as they are. You can’t undo this.")
+                } else if reviewed.changeCount == 1 {
+                    Text("Permanently remove the reviewed change from this device? Scores already saved to the shared game will stay as they are. You can’t undo this.")
+                } else {
+                    Text("Permanently remove the retained local changes for this game from this device? Scores already saved to the shared game will stay as they are. You can’t undo this.")
+                }
             }
         }
     }
@@ -120,10 +145,21 @@ struct GroupGameReviewView: View {
                 ProgressView("Synchronization is currently in progress.")
             case .unavailable(let reason):
                 Text(reason).foregroundStyle(.secondary)
-            case .discard(let confirmation):
+            case .discard(let reviewed):
+                switch review.recoveryOffer {
+                case .available(let recover):
+                    Button("Recover Local Changes") {
+                        confirmation = .recover(recover)
+                        isConfirming = true
+                    }
+                case .unavailable(let reason):
+                    if reason != review.resolutionMessage { Text(reason).foregroundStyle(.secondary) }
+                case nil:
+                    EmptyView()
+                }
                 Button("Discard Local Changes", role: .destructive) {
-                    discardConfirmation = confirmation
-                    confirmingDiscard = true
+                    confirmation = .discard(reviewed)
+                    isConfirming = true
                 }
             case .checkReceipt:
                 Button("Check Save Status") { resolutionTask = Task { await review.reconcile() } }

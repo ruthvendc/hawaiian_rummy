@@ -57,7 +57,7 @@ final class GroupGameSyncCoordinator {
         return try await action()
     }
 
-    func didDiscard(_ scope: GroupGameJournal.Scope) {
+    func didResolveLocalChanges(_ scope: GroupGameJournal.Scope) {
         backoff[scope] = nil
         journalChanged()
     }

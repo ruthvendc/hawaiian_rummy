@@ -4,11 +4,12 @@ import Observation
 
 enum GroupGameResolutionError: Error, Equatable {
     case busy, stale, ineligible, receiptMissing, receiptUnverified, refreshPending, newerSharedScores, persistence
+    case recoveryRequiresScorekeeper, recoveryIncludesCompletion, incompatibleScorecard
 }
 
 struct GroupGameReviewInspection {
     enum Resolution {
-        case discard, checkReceipt, refreshSaved, unavailable
+        case discard, recover, checkReceipt, refreshSaved, unavailable
     }
 
     struct Operation: Identifiable {
@@ -38,6 +39,7 @@ struct GroupGameReviewInspection {
     let wasScorekeeper: Bool
     let hadWriteAccess: Bool
     let resolution: Resolution
+    private let includesCompletion: Bool
 
     init(entry: GroupGameJournal.Entry) throws {
         let base = entry.confirmed
@@ -65,6 +67,7 @@ struct GroupGameReviewInspection {
         confirmed = base
         wasScorekeeper = entry.access.isScorekeeper(base.header.scorekeeperKey)
         hadWriteAccess = entry.access.canAdd
+        includesCompletion = entry.operations.contains { $0.request.action == .complete }
 
         var preceding: GroupGameSnapshot? = base
         var lastSequence = 0
@@ -140,6 +143,33 @@ struct GroupGameReviewInspection {
         }
     }
 
+    func recoveryIssue(
+        with game: GroupGameSnapshot, access: GroupRosterAccess, scope: GroupGameJournal.Scope
+    ) -> GroupGameResolutionError? {
+        guard resolution == .discard else { return .ineligible }
+        let header = game.header
+        guard header.id == scope.gameID, header.groupID == scope.groupID,
+              access.creatorKey == GroupRosterAccess(role: access.role, groupID: scope.groupID,
+                                                    account: scope.namespace.account).creatorKey else { return .ineligible }
+        guard !includesCompletion else { return .recoveryIncludesCompletion }
+        guard access.canAdd, access.isScorekeeper(header.scorekeeperKey) else { return .recoveryRequiresScorekeeper }
+        guard matchesScoringState(of: game), header.version.revision >= confirmed.header.version.revision,
+              !header.version.changeTag.isEmpty, operations.count <= Int.max - header.version.revision else {
+            return .incompatibleScorecard
+        }
+        return nil
+    }
+
+    func matchesScoringState(of game: GroupGameSnapshot) -> Bool {
+        let base = confirmed.header
+        let live = game.header
+        // Reassignment can change the scorekeeper, version, and modification date without changing scores.
+        return live.id == base.id && live.groupID == base.groupID && live.creatorKey == base.creatorKey &&
+            live.createdAt == base.createdAt && live.participants == base.participants &&
+            live.status == .inProgress && base.status == .inProgress &&
+            live.roundCount == base.roundCount && game.rounds == confirmed.rounds
+    }
+
     private static func status(
         for operation: GroupGameJournal.Operation, isHead: Bool, base: GroupGameVersion
     ) -> Operation.Status {
@@ -176,16 +206,22 @@ final class GroupGameReviewModel {
         case resolved(String)
     }
 
-    struct DiscardConfirmation {
+    struct Confirmation {
         fileprivate let entry: GroupGameJournal.Entry
         fileprivate let context: GroupsModel.GameResolutionContext
         fileprivate let reviewRequest: UUID
+        fileprivate let action: GroupGameReviewInspection.Resolution
         let changeCount: Int?
     }
 
     enum ResolutionOffer {
         case hidden, busy, unavailable(String)
-        case discard(DiscardConfirmation), checkReceipt, refreshSaved
+        case discard(Confirmation), checkReceipt, refreshSaved
+    }
+
+    enum RecoveryOffer {
+        case available(Confirmation)
+        case unavailable(String)
     }
 
     private enum Source {
@@ -247,7 +283,8 @@ final class GroupGameReviewModel {
             return .unavailable("Verify group access to resolve local changes.")
         }
         if context.gameUnavailable {
-            return .discard(.init(entry: entry, context: operationContext, reviewRequest: request, changeCount: nil))
+            return .discard(.init(entry: entry, context: operationContext, reviewRequest: request,
+                                  action: .discard, changeCount: nil))
         }
         guard case .current(_, let access, _) = source,
               case .ready(let inspection, _, _) = state else {
@@ -255,20 +292,36 @@ final class GroupGameReviewModel {
         }
         return switch inspection.resolution {
         case .discard:
-            .discard(.init(entry: entry, context: operationContext, reviewRequest: request, changeCount: inspection.operations.count))
+            .discard(.init(entry: entry, context: operationContext, reviewRequest: request,
+                           action: .discard, changeCount: inspection.operations.count))
         case .checkReceipt where access.canAdd: .checkReceipt
         case .checkReceipt: .unavailable("Your current group access doesn’t allow checking this save.")
         case .refreshSaved: .refreshSaved
-        case .unavailable: .unavailable("The retained changes couldn’t be verified for resolution.")
+        case .unavailable, .recover: .unavailable("The retained changes couldn’t be verified for resolution.")
         }
     }
 
-    func discard(_ confirmation: DiscardConfirmation) async {
-        guard confirmation.reviewRequest == request else {
-            resolutionMessage = Self.message(for: GroupGameResolutionError.stale, action: .discard)
+    var recoveryOffer: RecoveryOffer? {
+        guard case .discard(let discard) = resolutionOffer,
+              case .ready(let inspection, _, _) = state, case .current(let game, let access, _) = source else { return nil }
+        if let issue = inspection.recoveryIssue(with: game, access: access, scope: scope) {
+            return .unavailable(Self.message(for: issue, action: .recover))
+        }
+        return .available(.init(entry: discard.entry, context: discard.context, reviewRequest: discard.reviewRequest,
+                                action: .recover, changeCount: discard.changeCount))
+    }
+
+    func discard(_ confirmation: Confirmation) async { await confirm(.discard, with: confirmation) }
+
+    func recover(_ confirmation: Confirmation) async { await confirm(.recover, with: confirmation) }
+
+    private func confirm(_ action: GroupGameReviewInspection.Resolution, with confirmation: Confirmation) async {
+        guard confirmation.action == action, confirmation.reviewRequest == request,
+              reviewedEntry == confirmation.entry else {
+            resolutionMessage = Self.message(for: GroupGameResolutionError.stale, action: action)
             return
         }
-        await resolve(.discard, entry: confirmation.entry, operationContext: confirmation.context)
+        await resolve(action, entry: confirmation.entry, operationContext: confirmation.context)
     }
 
     func reconcile() async {
@@ -297,7 +350,12 @@ final class GroupGameReviewModel {
             resolutionRequest = nil
             if let session, remaining?.hasWorkToReview != true {
                 reviewedEntry = nil
-                resolved = (session, action == .discard ? "Local changes discarded." : "Shared scores confirmed.")
+                let message = switch action {
+                case .discard: "Local changes discarded."
+                case .recover: "Local changes queued to sync."
+                default: "Shared scores confirmed."
+                }
+                resolved = (session, message)
             } else {
                 await refresh()
                 if self.context?.session == session {
@@ -307,7 +365,9 @@ final class GroupGameReviewModel {
         } catch {
             guard resolutionRequest == id else { return }
             resolutionRequest = nil
-            if context != loadedContext || context?.gameUnavailable == true {
+            let resolutionError = error as? GroupGameResolutionError
+            if context != loadedContext || context?.gameUnavailable == true ||
+                resolutionError == .recoveryRequiresScorekeeper || resolutionError == .incompatibleScorecard {
                 await refresh()
             } else {
                 journalDidChange()
@@ -328,9 +388,15 @@ final class GroupGameReviewModel {
             "The shared scores changed after this save. The remaining local changes still need review."
         case GroupGameResolutionError.persistence: "Couldn’t save the update on this device. Your remaining changes are still here."
         case GroupGameResolutionError.ineligible: "The retained changes couldn’t be verified for resolution."
+        case GroupGameResolutionError.recoveryRequiresScorekeeper: "Recovery requires write access as the current scorekeeper."
+        case GroupGameResolutionError.recoveryIncludesCompletion: "Recovery is unavailable because these changes would complete the game."
+        case GroupGameResolutionError.incompatibleScorecard: "The current shared scorecard is incompatible with these local changes."
         default:
-            action == .discard ? "Couldn’t verify access to discard these changes. Try again."
-                : "Couldn’t check the save. Your remaining changes are still on this device."
+            switch action {
+            case .discard: "Couldn’t verify access to discard these changes. Try again."
+            case .recover: "Couldn’t verify the shared game for recovery. Your local changes are still on this device."
+            default: "Couldn’t check the save. Your remaining changes are still on this device."
+            }
         }
     }
 
@@ -472,6 +538,10 @@ final class GroupGameReviewModel {
                     loadedState = .resolved("There are no local changes to review.")
                     return nil
                 }
+                if source != nil, groups.isGameReviewVerified(scope) {
+                    loadedState = .resolved("Local changes no longer need review.")
+                    return nil
+                }
             }
         } catch {
             // The journal bytes are kept for any future recovery.
@@ -490,7 +560,10 @@ final class GroupGameReviewModel {
             return "You’re no longer the scorekeeper for this game."
         }
         if inspection.hadWriteAccess && !access.canAdd { return "Your current access to this group is read-only." }
-        if game.header.version != inspection.confirmed.header.version { return "The shared game has changed." }
+        if game.header.version != inspection.confirmed.header.version,
+           inspection.resolution != .discard || !inspection.matchesScoringState(of: game) {
+            return "The shared game has changed."
+        }
         return nil
     }
 
