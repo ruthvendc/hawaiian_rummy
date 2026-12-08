@@ -86,6 +86,7 @@ final class GroupGameSetup {
         loadedKey == loadKey ? roster?.players.filter { $0.retiredAt == nil } ?? [] : []
     }
     var hasLoadedRoster: Bool { loadedKey == loadKey && roster != nil }
+    var canCopyPlayers: Bool { online && canEditSelection && hasLoadedRoster && roster?.access.canAdd == true }
     var canEditSelection: Bool { !isSaving && pending == nil }
     var canStart: Bool {
         online && group != nil && hasLoadedRoster && roster?.access.canAdd == true && !isSaving &&

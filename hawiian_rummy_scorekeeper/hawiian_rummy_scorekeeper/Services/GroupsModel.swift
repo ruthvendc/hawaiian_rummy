@@ -228,6 +228,7 @@ final class GroupsModel {
     private var generation = UUID()
     @ObservationIgnored private var rosterRequests: [UUID: UUID] = [:]
     @ObservationIgnored private var rosterWrites: [UUID: UUID] = [:]
+    @ObservationIgnored private var rosterCopies: Set<GroupSummary.Scope> = []
 
     var groups: [GroupSummary] {
         guard let account else { return [] }
@@ -891,6 +892,14 @@ final class GroupsModel {
         }) { result in
             self.saveRoster(result.players.map { CachedGroupRoster.Player($0) }, for: group)
         }
+    }
+
+    func withPersonalPlayerCopy(in group: GroupSummary, session: UUID, copy: () async -> Void) async throws {
+        guard generation == session else { throw GroupRepositoryError.accountChanged }
+        guard containsGroup(group) else { throw GroupRosterError.accessLost }
+        guard rosterCopies.insert(group.scope).inserted else { throw GroupRosterError.writeInProgress }
+        defer { rosterCopies.remove(group.scope) }
+        await copy()
     }
 
     func changeRoster(_ change: GroupRosterChange, in group: GroupSummary, session: UUID) async throws {

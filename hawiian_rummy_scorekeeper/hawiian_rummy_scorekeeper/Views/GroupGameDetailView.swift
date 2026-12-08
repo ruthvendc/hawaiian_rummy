@@ -47,7 +47,7 @@ struct GroupGameDetailView: View {
         .toolbarBackground(Color.softPurpleBackground, for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         .keepsScreenOnDuringGameplay(available: ordinaryActiveGame != nil)
-        .navigationTitle("Group Game")
+        .navigationTitle(scoring.navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await scoring.refresh(forceConflictRead: true) }
         .toolbar {
@@ -361,7 +361,10 @@ struct GroupGameDetailView: View {
 
     private func activeGameIdentity(_ header: GroupGameHeader) -> some View {
         let identity = VStack(alignment: .leading, spacing: 4) {
-            Text(route.group.name).font(.headline)
+            Text(route.group.name)
+                .font(.headline)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
             if let date = header.createdAt {
                 Text(date.formatted(date: .abbreviated, time: .shortened))
                     .font(.caption)
@@ -573,6 +576,7 @@ private struct GroupGameDraftForm: View {
     let draft: GroupGameScoring.Draft
     @Binding var scoresheetRound: ScoresheetRoundSelection
     @State private var confirmingDiscard = false
+    @FocusState private var focusedPlayer: UUID?
 
     var body: some View {
         let status = GroupGameConnectionStatus(scoring: scoring, checkingConnection: false)
@@ -582,7 +586,7 @@ private struct GroupGameDraftForm: View {
         let editHand: ((ScoresheetHandTarget) -> Void)? = scoring.canBeginCorrection ? { beginCorrection($0) } : nil
         GameplayScoreForm(round: draft.round, hand: draft.hand, isCorrection: draft.isCorrection,
                           canSave: scoring.canSaveDraft, canCancel: !scoring.isSubmitting, returnTo: returnTo,
-                          cancel: cancel, save: { Task { await scoring.saveDraft(draftID: draft.id) } }) {
+                          cancel: cancel, save: saveScores) {
             if showNotice {
                 Section {
                     status
@@ -594,10 +598,11 @@ private struct GroupGameDraftForm: View {
                     }
                 }
             }
-            if scoring.draftNeedsReview { reviewSection }
+            if scoring.draftNeedsReview && !scoring.isSubmitting { reviewSection }
             Section {
                 ForEach(draft.participants, id: \.playerID) { player in
-                    PlayerScoreField(name: player.displayName, score: scoreBinding(for: player.playerID))
+                    PlayerScoreField(name: player.displayName, score: scoreBinding(for: player.playerID),
+                                     playerID: player.playerID, focusedPlayer: $focusedPlayer)
                 }
                 .disabled(scoring.isSubmitting || scoring.detail?.canScore != true)
             } header: {
@@ -627,10 +632,17 @@ private struct GroupGameDraftForm: View {
 
     private func beginCorrection(_ target: ScoresheetHandTarget) {
         guard scoring.draft?.id == draft.id else { return }
+        focusedPlayer = nil
         scoring.beginCorrection(round: target.round, hand: target.hand)
     }
 
+    private func saveScores() {
+        focusedPlayer = nil
+        Task { await scoring.saveDraft(draftID: draft.id) }
+    }
+
     private func cancel() {
+        focusedPlayer = nil
         if draft.values == draft.originalValues {
             scoring.closeDraft(draftID: draft.id)
         } else {

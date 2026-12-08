@@ -73,7 +73,7 @@ private struct RecordsScopeMenu: View {
             choices("Joined Groups", options: options.filter { !$0.id.isOwner })
         } label: {
             HStack(spacing: 8) {
-                Text("Scope")
+                Text("Records For")
                     .foregroundStyle(.primary)
                 Spacer(minLength: 8)
                 Text(currentLabel)
@@ -87,7 +87,7 @@ private struct RecordsScopeMenu: View {
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
-        .accessibilityLabel("Records scope")
+        .accessibilityLabel("Records For")
         .accessibilityValue(currentLabel)
         .accessibilityIdentifier("records.scope")
     }

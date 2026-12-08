@@ -1,3 +1,4 @@
+import CloudKit
 import SwiftUI
 import SwiftData
 
@@ -12,6 +13,7 @@ struct NewGameView: View {
     @State private var customTitle: String?
     @State private var playerIssue: String?
     @State private var restoreScope: RestorePlayersView.Scope?
+    @State private var personalCopyTarget: GroupPersonalPlayerCopyTarget?
     @State private var showingGameSaveError = false
     @FocusState private var isNameFieldFocused: Bool
     @ScaledMetric(relativeTo: .body) private var selectionBadgeSize: CGFloat = 34
@@ -60,7 +62,9 @@ struct NewGameView: View {
                     }
                 }
                 if scope == .group, let groupSetup {
-                    GroupGameSetupFields(setup: groupSetup)
+                    GroupGameSetupFields(setup: groupSetup) { group in
+                        personalCopyTarget = GroupPersonalPlayerCopyTarget(group: group, session: groupSetup.groups.accountGeneration)
+                    }
                 } else {
                     personalSections
                 }
@@ -102,6 +106,36 @@ struct NewGameView: View {
                 }
             }
         }
+        .sheet(item: $personalCopyTarget) { target in
+            groupPersonalCopy(for: target)
+        }
+        .onChange(of: groupSetup?.groups.accountGeneration) { _, _ in personalCopyTarget = nil }
+        .onChange(of: groupSetup?.group?.scope) { _, _ in personalCopyTarget = nil }
+    }
+
+    @ViewBuilder
+    private func groupPersonalCopy(for target: GroupPersonalPlayerCopyTarget) -> some View {
+        if let setup = groupSetup {
+            let hasAccess = isCurrent(target, in: setup)
+            GroupPersonalPlayerCopyView(
+                hasAccess: hasAccess,
+                canCopy: hasAccess && setup.canCopyPlayers,
+                roster: hasAccess ? setup.groups.cachedRoster(for: target.group)?.players ?? [] : [],
+                copy: { draft in
+                    guard isCurrent(target, in: setup) else { throw GroupRosterError.accessLost }
+                    guard setup.online else { throw CKError(.networkUnavailable) }
+                    try await setup.groups.changeRoster(.add(draft), in: target.group, session: target.session)
+                },
+                refresh: { if isCurrent(target, in: setup) { await setup.loadRoster() } },
+                withCopySession: { copy in
+                    try await setup.groups.withPersonalPlayerCopy(in: target.group, session: target.session, copy: copy)
+                }
+            )
+        }
+    }
+
+    private func isCurrent(_ target: GroupPersonalPlayerCopyTarget, in setup: GroupGameSetup) -> Bool {
+        setup.groups.accountGeneration == target.session && setup.group?.scope == target.group.scope
     }
 
     @ViewBuilder

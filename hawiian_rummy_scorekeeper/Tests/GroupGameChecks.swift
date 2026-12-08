@@ -14,6 +14,8 @@ struct GroupGameChecks {
         try await identityAndLifecycle()
         try await scoringSession()
         try await directGroupCorrections()
+        try await correctionWithNewerReadback()
+        try await personalPlayerBatchCopies()
         try await scoringProgression()
         try await offlineJournal()
         try await syncReplayAndRecovery()
@@ -111,6 +113,8 @@ struct GroupGameChecks {
         try save([5, 4], in: current, hand: 1)
         try save([3, 1], in: current, hand: 2)
         let next = PersonalScoreTarget(round: current, hand: 3, purpose: .enter)
+        let currentIDs = current.orderedParticipants.map(\.id)
+        var currentDraft = [currentIDs[0]: "6"]
         let unplayed = PersonalScoreTarget(round: current, hand: 3, purpose: .activeCorrection)
         let latest = PersonalScoreTarget(round: current, hand: 2, purpose: .activeCorrection)
         let oldest = PersonalScoreTarget(round: current, hand: 1, purpose: .activeCorrection)
@@ -136,13 +140,20 @@ struct GroupGameChecks {
                   GameplayScorecard(personal: earlier).columns.map(\.total) == ["10", "12"] &&
                   GameplayStanding.personalOverall(game).map(\.total) == ["11", "18"],
                   "Historical corrections update the selected round and overall standings")
+        currentDraft[currentIDs[1]] = "7"
+        let savedCurrent = try require(GameRules.parsedScores(for: currentIDs, values: currentDraft),
+                                       "The current hand still accepts scores entered before the corrections")
+        try GameRules.save(scores: savedCurrent, for: next.hand, in: next.round, context: context)
+        try check(GameplayScorecard(personal: current).hands[2].scores == savedCurrent &&
+                  PersonalScoreTarget(round: current, hand: 4, purpose: .enter).isAvailable,
+                  "The original personal entry saves its pre-correction and post-correction values and advances")
         game.completedAt = .now
         let completed = PersonalScoreTarget(round: earlier, hand: 1, purpose: .completedCorrection)
         try check(completed.isAvailable && !next.isAvailable && !historical.isAvailable,
                   "Completed games keep their existing correction path and close the active score editor")
         try save([2, 2], in: completed.round, hand: completed.hand)
         try check(game.isComplete && earlier.completedAt == earlierCompletedAt &&
-                  GameplayStanding.personalOverall(game).map(\.total) == ["12", "18"],
+                  GameplayStanding.personalOverall(game).map(\.total) == ["18", "25"],
                   "A completed personal game can still correct a recorded hand")
     }
 
@@ -328,23 +339,58 @@ struct GroupGameChecks {
         let scorekeeper = try await games.authorize()
         let reader = GroupRosterAccess(role: .reader, groupID: fixture.id, account: "member")
         var access = scorekeeper
-        let scoring = GroupGameScoring(hasGroup: { true }, load: {
+        var hasGroup = true
+        let longGroupName = "Disposable Group With a Long Name for Score Entry"
+        var groupName: String? = longGroupName
+        let scoring = GroupGameScoring(hasGroup: { hasGroup }, groupName: { groupName }, load: {
             .init(game: try await games.load(create.gameID), access: access, scorekeeperName: "Member")
         }, perform: games.perform, journal: { local }, receipt: games.receipt(for:))
         scoring.online = true
         await scoring.refresh()
+        try check(scoring.navigationTitle == longGroupName,
+                  "Gameplay uses the full authorized group name")
+        scoring.online = false
+        try check(scoring.navigationTitle == longGroupName, "Authorized cached metadata names offline gameplay")
+        groupName = " \n "
+        try check(scoring.navigationTitle == "Group Game", "Missing group metadata falls back to the generic title")
+        groupName = longGroupName
+        hasGroup = false
+        try check(scoring.navigationTitle == "Group Game", "Unauthorized gameplay does not disclose the group name")
+        hasGroup = true
+        scoring.online = true
+        await scoring.refresh()
         scoring.beginCorrection(round: 1, hand: 3)
         try check(scoring.draft == nil, "Unrecorded hands cannot start a correction")
+        scoring.beginScores(round: 1, hand: 3)
+        scoring.updateScore(for: fixture.playerIDs[0], value: "7")
+        let current = try require(scoring.draft, "Open the current hand before correcting history")
         scoring.beginCorrection(round: 1, hand: 1)
         let correction = try require(scoring.draft, "The older hand should open for the scorekeeper")
         try check(correction.isCorrection && correction.hand == 1 && correction.originalValues.values.sorted() == ["1", "1"],
                   "The older-hand editor shows only the selected hand's saved scores")
         for id in fixture.playerIDs { scoring.updateScore(for: id, value: "4", draftID: correction.id) }
         await scoring.saveDraft(draftID: correction.id)
+        let firstCorrection = try await games.load(create.gameID)
+        try check(firstCorrection.rounds[0].hands == [scored(1, points: 4, snapshot), scored(2, points: 2, snapshot)] &&
+                  scoring.draft?.id == current.id && scoring.draft?.values == current.values && !scoring.draftNeedsReview,
+                  "The first online correction updates only its target and keeps the partially filled current draft")
+        scoring.beginCorrection(round: 1, hand: 2)
+        let secondCorrection = try require(scoring.draft, "A second historical hand can be corrected in the same session")
+        for id in fixture.playerIDs { scoring.updateScore(for: id, value: "5", draftID: secondCorrection.id) }
+        await scoring.saveDraft(draftID: secondCorrection.id)
+        try check(scoring.draft?.id == current.id && scoring.draft?.values == current.values &&
+                  scoring.detail?.game.standings().map(\.total) == [9, 9],
+                  "Repeated online corrections preserve entered values and display recalculated totals")
+        scoring.updateScore(for: fixture.playerIDs[1], value: "8", draftID: current.id)
+        try check(scoring.canSaveDraft, "The resumed entry saves without a version review")
+        await scoring.saveDraft(draftID: current.id)
         let corrected = try await games.load(create.gameID)
-        try check(corrected.rounds[0].hands == [scored(1, points: 4, snapshot), scored(2, points: 2, snapshot)],
-                  "An authorized correction updates only the selected older hand in the current round")
-        await scoring.refresh()
+        try check(scoring.draft == nil && corrected.header.version.revision == snapshot.header.version.revision + 3 &&
+                  corrected.rounds[0].hands.last == GroupGameHand(number: 3, scores: [
+                    fixture.playerIDs[0]: 7, fixture.playerIDs[1]: 8
+                  ]) &&
+                  corrected.rounds[0].hands.count == 3 && local.load()?.operations.isEmpty == true,
+                  "The current hand commits once after both corrections with the latest CloudKit revision")
         scoring.beginCorrection(round: 1, hand: 2)
         let nowReadOnly = try require(scoring.draft, "The recorded hand should open before the role changes")
         for id in fixture.playerIDs { scoring.updateScore(for: id, value: "9", draftID: nowReadOnly.id) }
@@ -357,6 +403,120 @@ struct GroupGameChecks {
         try check(!scoring.canBeginCorrection && scoring.draft == nil && afterDenial == corrected &&
                   local.load()?.operations.isEmpty == true,
                   "Losing scoring authority blocks the open correction and subsequent attempts without queuing a write")
+    }
+
+    private static func correctionWithNewerReadback() async throws {
+        let fixture = Fixture()
+        let games = fixture.games(.editor, account: "member")
+        let create = fixture.creation()
+        _ = try await games.perform(create)
+        let initial = try await games.load(create.gameID)
+        _ = try await games.perform(change(initial, .saveHand(round: 1, hand: scored(1, points: 2, initial))))
+        let directory = try temporaryJournalDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = try journalGame(in: directory, fixture: fixture, gameID: create.gameID)
+        let access = try await games.authorize()
+        let scoring = GroupGameScoring(hasGroup: { true }, load: {
+            .init(game: try await games.load(create.gameID), access: access, scorekeeperName: "You")
+        }, perform: { operation in
+            let receipt = try await games.perform(operation)
+            let updated = try await games.load(create.gameID)
+            _ = try await games.perform(change(updated, .saveHand(round: 1, hand: scored(2, points: 9, updated))))
+            return receipt
+        }, journal: { journal })
+        scoring.online = true
+        await scoring.refresh()
+        scoring.beginScores(round: 1, hand: 2)
+        for id in fixture.playerIDs { scoring.updateScore(for: id, value: "8") }
+        let original = try require(scoring.draft, "Open the current group draft")
+        scoring.beginCorrection(round: 1, hand: 1)
+        for id in fixture.playerIDs { scoring.updateScore(for: id, value: "3") }
+        await scoring.saveDraft()
+        try check(scoring.draft?.id == original.id && scoring.draft?.version == original.version &&
+                  scoring.draft?.values == original.values && scoring.draftNeedsReview && !scoring.canSaveDraft,
+                  "A newer readback cannot silently make the old current draft writable")
+        let confirmed = try await games.load(create.gameID)
+        await scoring.saveDraft(draftID: original.id)
+        try check(try await games.load(create.gameID) == confirmed &&
+                  confirmed.rounds[0].hands.last == scored(2, points: 9, confirmed),
+                  "Continuing the older session cannot overwrite the concurrently recorded hand")
+    }
+
+    private static func personalPlayerBatchCopies() async throws {
+        let fixture = Fixture()
+        let zone = CKRecordZone.ID(zoneName: "RummyGroup-\(fixture.id.uuidString)", ownerName: "owner")
+        let root = CKRecord.ID(recordName: "group", zoneID: zone)
+        var role = GroupRosterAccess.Role.owner
+        let roster = GroupRoster(groupID: fixture.id, root: root, store: CopyRosterStore(transport: fixture.transport),
+                                 authorize: { .init(role: role, groupID: fixture.id, account: "owner") },
+                                 verifyAccount: {})
+        let active = try await roster.add(.init(id: UUID(), displayName: "Existing"))
+        let reserved = try await roster.add(.init(id: UUID(), displayName: "Reserved"))
+        _ = try await roster.setRetired(true, player: reserved)
+        var cached = try await roster.players().map(CachedGroupRoster.Player.init)
+        let players: [GroupPersonalPlayerCopy.Candidate] = ["First", "Second", "Third", "  existing ", "RESERVED", "first"]
+            .map { .init(id: UUID(), name: $0) }
+        let batch = GroupPersonalPlayerCopy()
+        try check(batch.unavailableReason(for: players[3], roster: cached)?.contains("active") == true &&
+                  batch.unavailableReason(for: players[4], roster: cached)?.contains("retired") == true,
+                  "Active and reserved names are excluded using the roster normalization rules")
+        batch.selectAll(players, roster: cached)
+        try check(batch.selectedPlayers(from: players, roster: cached).map(\.name) == ["First", "Second", "Third"],
+                  "Select All chooses eligible unique names")
+        batch.deselectAll()
+        try check(batch.selected.isEmpty && fixture.transport.commits == 3, "Selection and cancellation make no changes")
+        batch.selectAll(players, roster: cached)
+
+        // Simulate a new reservation after the picker loaded and a response lost after a real add.
+        let claimed = try await roster.add(.init(id: UUID(), displayName: "Second"))
+        var attempted: [GroupPlayerDraft] = []
+        var refreshes = 0
+        await batch.submit(players, roster: cached, save: { draft in
+            attempted.append(draft)
+            await batch.submit(players, roster: cached, save: { _ in throw Failure("Overlapping copy") }, refresh: {
+                refreshes += 100
+            })
+            _ = try await roster.add(draft)
+            if draft.displayName == "Third" { throw CKError(.networkFailure) }
+        }, refresh: { refreshes += 1 })
+        try check(attempted.count == 3 && refreshes == 1 &&
+                  batch.outcomes.map(\.name) == ["First", "Second", "Third"] &&
+                  batch.outcomes.map { $0.issue == nil } == [true, false, false],
+                  "A partial copy reports each outcome and rejects reentrant submission")
+        cached = try await roster.players().map(CachedGroupRoster.Player.init)
+        try check(batch.selectedPlayers(from: players, roster: cached).map(\.name) == ["Third"],
+                  "Roster refresh blocks the competing name while allowing the same ambiguous draft to be retried")
+        role = .reader
+        await batch.submit(players, roster: cached, save: { _ = try await roster.add($0) }, refresh: {})
+        try check(batch.outcomes.last?.issue == GroupRosterError.notAuthorized.localizedDescription,
+                  "A permission change is revalidated for an existing retry draft")
+        role = .owner
+        let commits = fixture.transport.commits
+        await batch.submit(players, roster: cached, save: { draft in
+            attempted.append(draft)
+            _ = try await roster.add(draft)
+        }, refresh: { refreshes += 1 })
+        let refreshed = try await roster.players()
+        var gameSelection = GroupGameSelection()
+        gameSelection.select(active.id, isSelected: true)
+        gameSelection.select(claimed.id, isSelected: true)
+        gameSelection.retainActivePlayers(refreshed)
+        try check(attempted.last?.id == attempted[2].id && fixture.transport.commits == commits &&
+                  batch.outcomes.map { $0.issue == nil } == [true, false, true] && batch.selected.contains(players[1].id) &&
+                  gameSelection.playerIDs == [active.id, claimed.id],
+                  "Retry confirms the same copy once and refreshing preserves existing game selections")
+    }
+
+    private struct CopyRosterStore: GroupRosterStore {
+        let transport: MemoryStore
+
+        func record(for id: CKRecord.ID) async throws -> GroupStoredRecord? { try await transport.record(for: id) }
+        func records() async throws -> [GroupStoredRecord] {
+            transport.records.values.filter { $0.record.recordType != "TestShare" }
+        }
+        func saveAtomically(_ values: [GroupStoredRecord]) async throws -> [CKRecord.ID: GroupStoredRecord] {
+            try await transport.saveAtomically(values)
+        }
     }
 
     private static func staleAndFailedWrites() async throws {
@@ -668,15 +828,19 @@ struct GroupGameChecks {
                 scoring.updateScore(for: id, value: "99", draftID: active.id)
                 scoring.updateScore(for: id, value: "6", draftID: correction.id)
             }
+            failSave = true
             await scoring.saveDraft(draftID: correction.id)
-            await scoring.saveDraft(draftID: active.id)
-            try check(scoring.draft?.id == active.id && scoring.draft?.values == active.values && scoring.draftNeedsReview &&
-                      local.load()?.operations.count == 9,
-                      "Only the earlier-round correction is saved and the restored active draft still requires version review")
+            try check(scoring.draft?.id == correction.id && scoring.suspendedEntry?.values == active.values &&
+                      scoring.changeIssue != nil && local.load()?.operations.count == 8,
+                      "A failed correction preserves both editors and leaves pending mutations unchanged")
+            failSave = false
+            await scoring.saveDraft(draftID: correction.id)
+            try check(scoring.draft?.id == active.id && scoring.draft?.values == active.values &&
+                      scoring.canSaveDraft && !scoring.draftNeedsReview && local.load()?.operations.count == 9,
+                      "Saving an earlier-round correction restores the same current draft ready to save without review")
 
             scoring.online = true
             await scoring.refresh()
-            scoring.reviewDraft(draftID: active.id)
             for id in fixture.playerIDs { scoring.updateScore(for: id, value: "4", draftID: active.id) }
             await scoring.saveDraft(draftID: active.id)
             try check(uploads.isEmpty && scoring.detail?.game.rounds.map(\.hands.count) == [7, 1],

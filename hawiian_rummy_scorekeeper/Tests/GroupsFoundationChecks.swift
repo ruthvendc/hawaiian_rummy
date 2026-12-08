@@ -630,6 +630,19 @@ struct GroupsFoundationChecks {
         try check(model.cachedRoster(for: wrongZone) == nil, "A matching group UUID cannot read another zone’s cache")
 
         let session = model.accountGeneration
+        var copyRuns = 0
+        var rejectedOverlap = false
+        try await model.withPersonalPlayerCopy(in: group, session: session) {
+            copyRuns += 1
+            do {
+                try await model.withPersonalPlayerCopy(in: group, session: session) { copyRuns += 1 }
+            } catch GroupRosterError.writeInProgress {
+                rejectedOverlap = true
+            } catch {}
+        }
+        try await model.withPersonalPlayerCopy(in: group, session: session) { copyRuns += 1 }
+        try check(rejectedOverlap && copyRuns == 2,
+                  "Copy sessions serialize overlapping submissions and allow a subsequent retry")
         try await model.changeRoster(in: group, session: session) { _ in retired }
         try check(model.cachedRoster(for: group)?.players.first?.isRetired == true,
                   "A confirmed write updates the cached row even before a fresh full load")

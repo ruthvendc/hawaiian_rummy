@@ -120,7 +120,10 @@ final class GroupGameSyncCoordinator {
     }
 
     @discardableResult
-    func run(_ job: Job, automatic: Bool = false, oneOperation: Bool = false) async -> Date? {
+    func run(
+        _ job: Job, automatic: Bool = false, oneOperation: Bool = false,
+        onExactCheckpoint: (UUID, GroupGameJournal.Entry) -> Void = { _, _ in }
+    ) async -> Date? {
         let scope = job.journal.scope
         guard !isRunning(scope), canContinue(job, automatic: automatic) else { return nil }
         active[scope] = "Checking shared scores"
@@ -148,6 +151,9 @@ final class GroupGameSyncCoordinator {
                 let live = try await job.load()
                 try requireCurrent(job, automatic: automatic)
                 let saved = try job.journal.checkpoint(live.game, access: live.access, operationID: committed.request.id)
+                if let saved, case .synced(let revision) = committed.state, live.game.header.version.revision == revision {
+                    onExactCheckpoint(committed.request.id, saved)
+                }
                 backoff[scope] = nil
                 journalChanged()
                 job.didCheckpoint(live.game)

@@ -32,6 +32,7 @@ struct GroupGameSetupLifecycle: ViewModifier {
 
 struct GroupGameSetupFields: View {
     let setup: GroupGameSetup
+    let copyPlayers: (GroupSummary) -> Void
     @ScaledMetric(relativeTo: .body) private var selectionBadgeSize: CGFloat = 34
 
     var body: some View {
@@ -72,6 +73,11 @@ struct GroupGameSetupFields: View {
                     }
                     ForEach(setup.activePlayers) { player in
                         playerRow(player)
+                    }
+                    if let group = setup.group, setup.canCopyPlayers {
+                        Button("Copy Personal Players", systemImage: "person.crop.circle.badge.plus") {
+                            copyPlayers(group)
+                        }
                     }
                 }
                 if setup.isSaving { ProgressView("Starting game…") }

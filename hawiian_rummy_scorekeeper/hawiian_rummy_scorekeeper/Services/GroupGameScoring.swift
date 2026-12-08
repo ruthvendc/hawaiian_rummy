@@ -37,6 +37,7 @@ final class GroupGameScoring {
     private let perform: (GroupGameOperation) async throws -> GroupGameReceipt
     private let loadCandidates: () async throws -> [GroupGameScorekeeperCandidate]
     private let hasGroup: () -> Bool
+    private let groupName: () -> String?
     private let gameIsUnavailable: () -> Bool
     private let noteGameUnavailable: () -> Void
     private let journal: () throws -> GroupGameJournal.Game
@@ -82,6 +83,7 @@ final class GroupGameScoring {
 
     init(
         hasGroup: @escaping () -> Bool,
+        groupName: @escaping () -> String? = { nil },
         load: @escaping () async throws -> Detail,
         perform: @escaping (GroupGameOperation) async throws -> GroupGameReceipt,
         journal: @escaping () throws -> GroupGameJournal.Game,
@@ -95,6 +97,7 @@ final class GroupGameScoring {
         makeConflictReview: ((GroupGameJournal.Scope) -> GroupGameReviewModel)? = nil
     ) {
         self.hasGroup = hasGroup
+        self.groupName = groupName
         self.load = load
         self.perform = perform
         self.journal = journal
@@ -120,7 +123,9 @@ final class GroupGameScoring {
             account != nil && groups.scoringAccount == account && groups.containsGroup(group) &&
                 reviewScope().flatMap { groups.gameReviewContext(for: $0)?.membershipDenied } != true
         }
-        self.init(hasGroup: hasGroup, load: {
+        self.init(hasGroup: hasGroup, groupName: {
+            groups.groups.first { $0.scope == group.scope }?.name
+        }, load: {
             guard hasGroup() else { throw GroupRepositoryError.accountChanged }
             return try await groups.withSharedGroup(group, session: groups.accountGeneration) { repository, account in
                 let (game, access) = try await repository.games(for: group, account: account).loadWithAccess(route.gameID)
@@ -153,6 +158,11 @@ final class GroupGameScoring {
     }
 
     var canView: Bool { !accessLost && hasGroup() }
+    var navigationTitle: String {
+        guard canView, let groupName = groupName()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !groupName.isEmpty else { return "Group Game" }
+        return groupName
+    }
     var canShowGame: Bool { canView && !gameIsUnavailable() }
     var hasLiveSnapshot: Bool { canShowGame && online && isFresh }
     var hasWorkToReview: Bool { saved?.hasWorkToReview == true && !journalReadFailed }
@@ -304,10 +314,17 @@ final class GroupGameScoring {
                         from: draft.version)
     }
 
-    private func finishScoreDraft() {
-        // Preserve the original edit version so a changed scorecard uses the existing review flow.
+    private func finishScoreDraft(afterCorrectionFrom original: EditVersion? = nil, to version: EditVersion? = nil) {
         draft = suspendedEntry
         suspendedEntry = nil
+        // Only carry a still-open hand across the exact change made by its own correction.
+        if let draft, let original, let version, draft.version == original, canShowGame,
+           detail?.canScore == true, saved?.isEligible == true, saved?.needsReview == false,
+           let activeRound = detail?.game.rounds.last, draft.round == activeRound.id.number,
+           draft.hand == activeRound.hands.count + 1, acceptsHand(draft.hand, in: activeRound),
+           draft.participants == detail?.game.header.participants {
+            self.draft?.version = version
+        }
     }
 
     func advance(from version: EditVersion) async {
@@ -376,14 +393,20 @@ final class GroupGameScoring {
         do {
             let local = try journal()
             let entry = try local.append(action, editID: version.local, submitImmediately: submitImmediately)
-            if case .saveHand = action { finishScoreDraft() }
             try showLocal(entry)
             coordinator.journalChanged()
-            if entry.operations.last?.state == .pendingConfirmation {
+            var knownEntry = entry
+            if let appended = entry.operations.last, appended.state == .pendingConfirmation {
                 isFresh = false
-                await synchronize(local, oneOperation: true)
+                await synchronize(local, oneOperation: true, onExactCheckpoint: { operationID, checkpoint in
+                    if operationID == appended.request.id { knownEntry = checkpoint }
+                })
             } else {
                 requestSync()
+            }
+            if case .saveHand = action {
+                let resumeVersion = saved?.editID == knownEntry.editID ? editVersion : nil
+                finishScoreDraft(afterCorrectionFrom: version, to: resumeVersion)
             }
         } catch GroupGameJournalError.staleEditor {
             restoreJournal()
@@ -393,9 +416,12 @@ final class GroupGameScoring {
         }
     }
 
-    private func synchronize(_ local: GroupGameJournal.Game, oneOperation: Bool) async {
+    private func synchronize(
+        _ local: GroupGameJournal.Game, oneOperation: Bool,
+        onExactCheckpoint: (UUID, GroupGameJournal.Entry) -> Void = { _, _ in }
+    ) async {
         let version = saved?.confirmed.header.version
-        await coordinator.run(makeSyncJob(local), oneOperation: oneOperation)
+        await coordinator.run(makeSyncJob(local), oneOperation: oneOperation, onExactCheckpoint: onExactCheckpoint)
         guard canView else { discardInaccessibleGame(); return }
         restoreJournal()
         if saved?.confirmed.header.version != version, saved?.needsReview == false { isFresh = online }

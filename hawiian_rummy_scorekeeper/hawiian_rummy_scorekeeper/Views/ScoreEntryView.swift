@@ -26,6 +26,7 @@ private struct PersonalScoreEditor: View {
     let editHand: ((PersonalScoreTarget) -> Void)?
     @State private var values: [UUID: String]
     @State private var showingSaveError = false
+    @FocusState private var focusedPlayer: UUID?
 
     init(target: PersonalScoreTarget, returnTo: ScoresheetHandTarget? = nil, editHand: ((PersonalScoreTarget) -> Void)? = nil) {
         self.target = target
@@ -44,9 +45,15 @@ private struct PersonalScoreEditor: View {
     }
 
     var body: some View {
+        let beginCorrection: ((PersonalScoreTarget) -> Void)? = editHand.map { edit in
+            { selected in
+                focusedPlayer = nil
+                edit(selected)
+            }
+        }
         GameplayScoreForm(round: round.number, hand: target.hand, isCorrection: target.isCorrection,
                           canSave: canEdit && parsedScores != nil, returnTo: returnTo,
-                          cancel: { dismiss() }, save: saveScores) {
+                          cancel: closeEditor, save: saveScores) {
             if !canEdit {
                 Section {
                     Label("This hand changed or is no longer available. Close this form to see the latest scores.",
@@ -55,12 +62,13 @@ private struct PersonalScoreEditor: View {
             } else {
                 Section("Scores") {
                     ForEach(round.orderedParticipants) { participant in
-                        PlayerScoreField(name: participant.displayName, score: scoreBinding(for: participant))
+                        PlayerScoreField(name: participant.displayName, score: scoreBinding(for: participant),
+                                         playerID: participant.id, focusedPlayer: $focusedPlayer)
                     }
                 }
                 if !target.isCorrection {
                     Section {
-                        PersonalGameplayScoresheet(round: round, currentHand: target.hand, editHand: editHand)
+                        PersonalGameplayScoresheet(round: round, currentHand: target.hand, editHand: beginCorrection)
                     }
                 }
             }
@@ -80,11 +88,16 @@ private struct PersonalScoreEditor: View {
         guard canEdit, let parsedScores else { return }
         do {
             try GameRules.save(scores: parsedScores, for: target.hand, in: round, context: context)
-            dismiss()
+            closeEditor()
         } catch {
             context.rollback()
             showingSaveError = true
         }
+    }
+
+    private func closeEditor() {
+        focusedPlayer = nil
+        dismiss()
     }
 }
 
@@ -129,6 +142,8 @@ struct GameplayScoreForm<Content: View>: View {
 struct PlayerScoreField: View {
     let name: String
     @Binding var score: String
+    let playerID: UUID
+    let focusedPlayer: FocusState<UUID?>.Binding
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -140,6 +155,7 @@ struct PlayerScoreField: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             TextField("Score", text: $score)
+                .focused(focusedPlayer, equals: playerID)
                 .keyboardType(.numberPad)
                 .font(.body.monospacedDigit())
                 .frame(minWidth: 70, idealWidth: 84)

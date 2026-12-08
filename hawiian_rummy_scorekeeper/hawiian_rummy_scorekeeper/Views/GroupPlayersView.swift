@@ -1,3 +1,4 @@
+import CloudKit
 import Network
 import SwiftData
 import SwiftUI
@@ -20,7 +21,7 @@ struct GroupPlayersView: View {
     @State private var renameName = ""
     @State private var retiring: GroupPlayerIdentity?
     @State private var showingRetired = false
-    @State private var showingPersonalCopy = false
+    @State private var personalCopyTarget: GroupPersonalPlayerCopyTarget?
 
     private var saved: CachedGroupRoster? { model.cachedRoster(for: group) }
     private var canConnect: Bool { canView && scenePhase == .active && hasConnection == true }
@@ -94,22 +95,28 @@ struct GroupPlayersView: View {
                 loaded = nil
                 renaming = nil
                 retiring = nil
-                showingPersonalCopy = false
+                personalCopyTarget = nil
             }
         }
         .sheet(item: $renaming) { original in
             if canView { renameForm(original) }
         }
-        .sheet(isPresented: $showingPersonalCopy, onDismiss: { actionIssue = nil }) {
-            if canView {
-                GroupPersonalPlayerCopyView(
-                    canCopy: canAdd, isSaving: isSaving, issue: actionIssue,
-                    conflict: { name, id in nameConflict(name, excluding: id) },
-                    copy: { draft in
-                        await perform(.add(draft)) { showingPersonalCopy = false }
-                    }
-                )
-            }
+        .sheet(item: $personalCopyTarget) { target in
+            let hasAccess = canView && target.session == model.accountGeneration
+            GroupPersonalPlayerCopyView(
+                hasAccess: hasAccess,
+                canCopy: hasAccess && canAdd,
+                roster: hasAccess ? saved?.players ?? [] : [],
+                copy: { draft in
+                    guard canView, target.session == model.accountGeneration else { throw GroupRosterError.accessLost }
+                    guard canConnect else { throw CKError(.networkUnavailable) }
+                    try await model.changeRoster(.add(draft), in: target.group, session: target.session)
+                },
+                refresh: { if target.session == model.accountGeneration { await reload() } },
+                withCopySession: { copy in
+                    try await model.withPersonalPlayerCopy(in: target.group, session: target.session, copy: copy)
+                }
+            )
         }
         .alert("Retire player?", isPresented: Binding(
             get: { canView && retiring != nil },
@@ -144,9 +151,9 @@ struct GroupPlayersView: View {
             .disabled(!canAdd)
             .listRowInsets(EdgeInsets(top: 14, leading: 16, bottom: 18, trailing: 16))
             if let addConflict { statusText(addConflict) }
-            Button("Copy a Personal Player", systemImage: "person.crop.circle.badge.plus") {
+            Button("Copy Personal Players", systemImage: "person.crop.circle.badge.plus") {
                 actionIssue = nil
-                showingPersonalCopy = true
+                personalCopyTarget = GroupPersonalPlayerCopyTarget(group: group, session: model.accountGeneration)
             }
             .disabled(!canAdd)
         }
@@ -273,13 +280,7 @@ struct GroupPlayersView: View {
     }
 
     private func nameConflict(_ name: String, excluding id: UUID) -> String? {
-        let key = PlayerName.comparisonKey(name)
-        guard !key.isEmpty, let match = saved?.players.first(where: {
-            $0.id != id && PlayerName.comparisonKey($0.displayName) == key
-        }) else { return nil }
-        return match.isRetired
-            ? "A retired player in this group already has that name."
-            : "An active player in this group already has that name."
+        GroupPersonalPlayerCopy.nameConflict(name, excluding: id, roster: saved?.players ?? [])
     }
 
     private func addPlayer() {
@@ -349,85 +350,160 @@ struct GroupPlayersView: View {
     }
 }
 
-private struct GroupPersonalPlayerCopyView: View {
+struct GroupPersonalPlayerCopyTarget: Identifiable {
+    let group: GroupSummary
+    let session: UUID
+    var id: GroupSummary.Scope { group.scope }
+}
+
+struct GroupPersonalPlayerCopyView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.personalDeletionTargets) private var deletionTargets
     @Query(sort: \PlayerProfile.name) private var storedPlayers: [PlayerProfile]
-    @State private var selectedID: UUID?
-    @State private var draft: GroupPlayerDraft?
+    @State private var batch = GroupPersonalPlayerCopy()
+    @State private var submissionIssue: String?
 
+    let hasAccess: Bool
     let canCopy: Bool
-    let isSaving: Bool
-    let issue: String?
-    let conflict: (String, UUID) -> String?
-    let copy: (GroupPlayerDraft) async -> Void
+    let roster: [CachedGroupRoster.Player]
+    let copy: (GroupPlayerDraft) async throws -> Void
+    let refresh: () async -> Void
+    let withCopySession: (() async -> Void) async throws -> Void
 
     private var players: [PlayerProfile] { storedPlayers.filter { !deletionTargets.players.contains($0.id) } }
-    private var duplicate: String? { draft.flatMap { conflict($0.displayName, $0.id) } }
+    private var active: [GroupPersonalPlayerCopy.Candidate] {
+        PlayerProfile.orderedActivePlayers(players).map { .init(id: $0.id, name: $0.name) }
+    }
+    private var retired: [GroupPersonalPlayerCopy.Candidate] {
+        players.filter(\.isRetired).map { .init(id: $0.id, name: $0.name) }
+    }
 
     var body: some View {
+        let candidates = active + retired
+        let selection = batch.selectedPlayers(from: candidates, roster: roster)
+        let selectedNames = Set(selection.map { PlayerName.comparisonKey(batch.name(for: $0)) })
+
         NavigationStack {
             List {
-                Section {
-                    if players.isEmpty {
-                        Text("No personal players").foregroundStyle(.secondary)
-                    } else {
-                        ForEach(PlayerProfile.orderedActivePlayers(players)) { player in
-                            personalPlayerRow(player)
-                        }
-                    }
-                } footer: {
-                    Text("Copies the name to this group. The personal player and their scores stay in your personal history.")
-                }
-                let retiredPlayers = players.filter(\.isRetired)
-                if !retiredPlayers.isEmpty {
+                if !hasAccess {
+                    Text("Group access is no longer available.").foregroundStyle(.secondary)
+                } else if candidates.isEmpty {
+                    Text("No personal players").foregroundStyle(.secondary)
+                } else {
                     Section {
-                        DisclosureGroup("Retired Personal Players") {
-                            ForEach(retiredPlayers) { player in personalPlayerRow(player) }
+                        Button("Select All") { batch.selectAll(candidates, roster: roster) }
+                            .disabled(candidates.allSatisfy { batch.unavailableReason(for: $0, roster: roster) != nil })
+                        Button("Deselect All") { batch.deselectAll() }
+                            .disabled(batch.selected.isEmpty)
+                        Text("\(selection.count) selected").foregroundStyle(.secondary)
+                    }
+                    .disabled(batch.isCopying)
+                    copyStatus
+                    Section {
+                        ForEach(active) { player in
+                            playerRow(player, among: candidates, selectedNames: selectedNames)
+                        }
+                    } footer: {
+                        Text("Copies names to this group. Personal players and their scores stay in your personal history.")
+                    }
+                    if !retired.isEmpty {
+                        Section("Retired Personal Players") {
+                            ForEach(retired) { player in
+                                playerRow(player, among: candidates, selectedNames: selectedNames)
+                            }
                         }
                     }
                 }
-                if isSaving { ProgressView("Copying player…") }
-                if let duplicate { Text(duplicate).foregroundStyle(.secondary) }
-                else if let issue { Text(issue).foregroundStyle(.secondary) }
-                if !canCopy && !isSaving {
-                    Text("Connect to iCloud to copy a player.").foregroundStyle(.secondary)
+                if hasAccess && !canCopy && !batch.isCopying {
+                    Text("An iCloud connection and permission to add group players are required.")
+                        .foregroundStyle(.secondary)
                 }
             }
             .scrollContentBackground(.hidden)
             .background(Color.softPurpleBackground)
-            .navigationTitle("Copy Personal Player")
+            .navigationTitle("Copy Personal Players")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.disabled(isSaving)
+                    Button(batch.outcomes.isEmpty ? "Cancel" : "Done") { dismiss() }
+                        .disabled(batch.isCopying)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Copy") {
-                        guard let draft else { return }
-                        Task { await copy(draft) }
+                    Button("Copy \(selection.count)") {
+                        Task { await submit(candidates) }
                     }
-                    .disabled(!canCopy || isSaving || draft == nil || duplicate != nil ||
-                              !players.contains(where: { $0.id == selectedID }))
+                    .disabled(!canCopy || batch.isCopying || selection.isEmpty)
                 }
             }
         }
-        .interactiveDismissDisabled(isSaving)
+        .interactiveDismissDisabled(batch.isCopying)
     }
 
-    private func personalPlayerRow(_ player: PlayerProfile) -> some View {
-        Button {
-            guard selectedID != player.id else { return }
-            selectedID = player.id
-            draft = GroupPlayerDraft(id: UUID(), displayName: player.name)
-        } label: {
-            HStack {
-                Text(player.name).foregroundStyle(.primary)
-                Spacer()
-                if selectedID == player.id { Image(systemName: "checkmark") }
+    private func submit(_ candidates: [GroupPersonalPlayerCopy.Candidate]) async {
+        guard !batch.isCopying else { return }
+        submissionIssue = nil
+        do {
+            try await withCopySession {
+                await batch.submit(candidates, roster: roster, save: copy, refresh: refresh)
+            }
+        } catch {
+            submissionIssue = GroupsModel.message(for: error)
+        }
+    }
+
+    @ViewBuilder
+    private var copyStatus: some View {
+        let copied = batch.outcomes.filter { $0.issue == nil }
+        let failed = batch.outcomes.filter { $0.issue != nil }
+        if batch.isCopying { ProgressView("Copying players…") }
+        if let submissionIssue { Text(submissionIssue).foregroundStyle(.secondary) }
+        if !failed.isEmpty {
+            Section("Couldn’t Copy") {
+                ForEach(failed) { outcome in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(outcome.name)
+                        if let issue = outcome.issue { Text(issue).font(.footnote).foregroundStyle(.secondary) }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
             }
         }
-        .accessibilityAddTraits(selectedID == player.id ? .isSelected : [])
-        .disabled(isSaving)
+        if !copied.isEmpty {
+            Section("Copied") { ForEach(copied) { Text($0.name) } }
+        }
+    }
+
+    @ViewBuilder
+    private func playerRow(
+        _ player: GroupPersonalPlayerCopy.Candidate,
+        among candidates: [GroupPersonalPlayerCopy.Candidate], selectedNames: Set<String>
+    ) -> some View {
+        let name = batch.name(for: player)
+        let selected = batch.selected.contains(player.id)
+        let duplicateSelection = !selected && selectedNames.contains(PlayerName.comparisonKey(name))
+        let reason = batch.unavailableReason(for: player, roster: roster) ??
+            (duplicateSelection ? "Another selected personal player has this name." : nil)
+        if let reason {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(name)
+                Text(reason).font(.footnote).foregroundStyle(.secondary)
+            }
+            .frame(minHeight: 44, alignment: .leading)
+            .accessibilityElement(children: .combine)
+        } else {
+            Button {
+                batch.toggle(player, among: candidates, roster: roster)
+            } label: {
+                HStack {
+                    Text(name).foregroundStyle(.primary)
+                    Spacer()
+                    if selected { Image(systemName: "checkmark").accessibilityHidden(true) }
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .disabled(batch.isCopying)
+        }
     }
 }
