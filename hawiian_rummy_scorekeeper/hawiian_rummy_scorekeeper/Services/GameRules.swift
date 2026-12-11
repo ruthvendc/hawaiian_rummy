@@ -22,7 +22,7 @@ struct LevelDefinition: Identifiable {
 
 struct Standing: Identifiable {
     let participant: RoundParticipant
-    let total: Int
+    let total: Int128
     let rank: Int
     let isLeader: Bool
     var id: UUID { participant.id }
@@ -60,14 +60,14 @@ enum GameRules {
         }
     }
 
-    static func score(for participant: RoundParticipant, in round: GameRound) -> Int {
+    static func score(for participant: RoundParticipant, in round: GameRound) -> Int128 {
         total((round.levels ?? []).flatMap { $0.entries ?? [] }
-            .filter { $0.participant?.id == participant.id }.map(\.score))
+            .filter { $0.participant?.id == participant.id }.map { Int128($0.score) })
     }
 
-    static func score(for player: PlayerProfile, in game: Game) -> Int {
+    static func score(for player: PlayerProfile, in game: Game) -> Int128 {
         total((game.rounds ?? []).flatMap { $0.levels ?? [] }.flatMap { $0.entries ?? [] }
-            .filter { $0.participant?.player?.id == player.id }.map(\.score))
+            .filter { $0.participant?.player?.id == player.id }.map { Int128($0.score) })
     }
 
     static func standings(for round: GameRound) -> [Standing] {
@@ -77,7 +77,7 @@ enum GameRules {
             }
     }
 
-    static func gameStandings(for game: Game) -> [(PlayerProfile, Int, Int)] {
+    static func gameStandings(for game: Game) -> [(PlayerProfile, Int128, Int)] {
         ranked(game.players ?? [], name: \.name, score: { score(for: $0, in: game) })
     }
 

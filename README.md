@@ -42,7 +42,7 @@ Hawaiian Rummy Scorekeeper is local-first.
 - Personal games, scores, and players use SwiftData on the device and sync through the player's private iCloud database.
 - Groups uses Apple CloudKit to share group rosters, games, and scores with approved members.
 - The app has no separate account system, developer-operated backend, analytics, or advertising.
-- Deleting a personal game removes its associated rounds and scores from the local records.
+- Deleting a personal game removes its rounds and scores, with iCloud reconciling the deletion across the player's devices. See the [privacy policy](hawiian_rummy_scorekeeper/privacy/PRIVACY.md) for storage, sharing, and deletion details.
 
 ## Requirements
 
@@ -57,6 +57,18 @@ Hawaiian Rummy Scorekeeper is local-first.
 4. Press **Run** (`⌘R`).
 
 ## Groups CloudKit Configuration
+
+### Trusted group access
+
+The product owner accepted the trusted group model for the initial release in Phase 6B.1. CloudKit controls access to the private share. The owner approves membership, and approved participants are granted CloudKit shared-write access. That access can modify or delete records included in the share, subject to CloudKit's share protections. Invite and approve people you trust with group data. [Apple CKShare permissions](https://developer.apple.com/documentation/cloudkit/ckshare)
+
+The app verifies membership and enforces the assigned scorekeeper role, owner-only management, scorekeeper reassignment restrictions, and read-only scoring after a game is completed. It also enforces version checks, authorized journal replay and receipt reconciliation, safe conflict review and discard, and authorization and cache isolation for Group Records. These rules apply to operations performed through the app. CloudKit enforces share access and the conditional atomic writes the app requests. It does not independently enforce the app's scorekeeper role or completed-game scoring rules.
+
+### Large group game deletion
+
+Permanent deletion of a single Group game is atomic. It removes the game's round records and previous mutation receipts, writes a minimal tombstone and deletion receipt, and checks the owner share in the same operation. When CloudKit rejects the batch for size, the app reports the limit and the game stays intact.
+
+With seven scored hands in each round, a completed game uses `9 × rounds + 4` items in its delete request. For `R` rounds, the request deletes `R` round records and receipts for `7R` hand saves, `R − 1` round advances, creation, and completion. It also saves the tombstone, deletion receipt, and owner share. Each extra correction or reassignment adds another receipt. Under Apple's guideline of 400 items per operation, 44 full rounds with no extra mutations reach the guideline and 45 exceed it. For a completed 10-round game, 307 extra mutations would take the request past 400 items. CloudKit also limits request size and can change its limits. This is an accepted initial-release limitation for unusually long or heavily edited games. Revisit it if ordinary use approaches those counts. [Apple CloudKit request limits](https://developer.apple.com/documentation/cloudkit/ckerror/limitexceeded)
 
 ### Development completed
 
@@ -87,7 +99,7 @@ Use disposable Groups data for new tests. Preserve the original `Game-Verificati
 1. After approval, deploy the CloudKit schema to Production. Confirm public `GroupV1` has the same read-only client permissions as Development. Create the same marker in the Production Public database’s `_defaultZone` and set `name` to `Production`. Create it separately because schema deployment copies record types, fields, and indexes while Development records stay in Development. [Apple CloudKit schema deployment](https://developer.apple.com/documentation/cloudkit/deploying-an-icloud-container-s-schema)
 2. Refresh the App Store distribution profile to authorize `InProcessShareAccessRequests`. Verify that the exported build carries that value and the signed `com.apple.developer.icloud-container-environment` entitlement is `Production` for the existing container.
 3. After upload approval, run one TestFlight acceptance session. Confirm an in-place upgrade preserves existing personal history and can save a new personal score. Use a disposable Production group to verify invitation delivery on cold launch and while the app is running, then save one shared hand offline and confirm it syncs to both accounts after reconnecting.
-4. Before App Store submission, reconcile the [repository privacy policy](hawiian_rummy_scorekeeper/privacy/PRIVACY.md) and App Store Connect privacy answers with personal iCloud sync and Groups sharing. [Apple App Store privacy details](https://developer.apple.com/app-store/app-privacy-details/)
+4. Before App Store submission, confirm and publish the updated repository privacy policy and review the App Store Connect privacy answers against the app's actual data practices. Distribution and publication require separate approval. [Repository privacy policy](hawiian_rummy_scorekeeper/privacy/PRIVACY.md) · [Apple App Store privacy details](https://developer.apple.com/app-store/app-privacy-details/)
 
 ## Project Structure
 

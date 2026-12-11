@@ -140,7 +140,7 @@ struct RecordsStatistics: Equatable {
             }
             // The stable sort retains personal input order at equal timestamps, as before.
             guard history.source == .group else { return false }
-            if left.gameID != right.gameID { return left.gameID.uuidString < right.gameID.uuidString }
+            // The Group adapter has already withheld streaks for cross-game ties.
             return left.number < right.number
         }
     }

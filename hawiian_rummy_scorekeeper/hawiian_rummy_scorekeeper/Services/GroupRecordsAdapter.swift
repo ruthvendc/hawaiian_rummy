@@ -46,6 +46,7 @@ enum GroupRecordsAdapter {
         var games: [RecordsHistory.Game] = []
         var rounds: [RecordsHistory.Round] = []
         var historicalNames: [UUID: HistoricalName] = [:]
+        var gameByRoundDate: [Date: UUID] = [:]
         var hasReliableRoundOrder = true
 
         for game in history.games {
@@ -57,7 +58,8 @@ enum GroupRecordsAdapter {
             let normalized = try normalize(game)
             games.append(normalized.game)
             rounds.append(contentsOf: normalized.rounds)
-            hasReliableRoundOrder = hasReliableRoundOrder && hasConsistentDates(normalized.rounds)
+            hasReliableRoundOrder = hasReliableRoundOrder &&
+                hasConsistentDates(normalized.rounds, gameByDate: &gameByRoundDate)
 
             for player in game.participants {
                 let candidate = HistoricalName(name: player.displayName, date: createdAt ?? completedAt, gameID: game.id)
@@ -141,11 +143,13 @@ enum GroupRecordsAdapter {
         totals.map { RecordsHistory.Score(playerID: $0.key, points: $0.value) }
     }
 
-    private static func hasConsistentDates(_ rounds: [RecordsHistory.Round]) -> Bool {
+    private static func hasConsistentDates(_ rounds: [RecordsHistory.Round], gameByDate: inout [Date: UUID]) -> Bool {
         var previous: Date?
         for round in rounds {
             guard let date = round.createdAt, date.timeIntervalSinceReferenceDate.isFinite,
-                  previous.map({ $0 <= date }) ?? true else { return false }
+                  previous.map({ $0 <= date }) ?? true,
+                  gameByDate[date, default: round.gameID] == round.gameID else { return false }
+            gameByDate[date] = round.gameID
             previous = date
         }
         return true

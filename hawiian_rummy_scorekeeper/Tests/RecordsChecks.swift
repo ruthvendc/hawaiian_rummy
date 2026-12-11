@@ -11,6 +11,7 @@ struct RecordsChecks {
         try averageThresholdAndPrecision()
         try emptyAndDetachedEntries()
         try identityAndEdits()
+        try persistedScoresBeyondInt()
         print("Personal Records characterization passed")
     }
 
@@ -163,5 +164,64 @@ struct RecordsChecks {
         let reused = PlayerProfile(name: "Former")
         try check(LifetimeRecords(players: [a, reused], games: [finished]).rows.map { $0.player.id } == [a.id],
                   "A reused former name does not inherit past participation")
+    }
+
+    private static func persistedScoresBeyondInt() throws {
+        let schema = Schema([PlayerProfile.self, Game.self, GameRound.self, RoundParticipant.self, LevelResult.self, ScoreEntry.self])
+        let store = try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none))
+        let context = store.mainContext
+        let players = ["Amy", "Bea", "Zoe"].map { PlayerProfile(name: $0) }
+        let game = Game(title: "Wide scores", players: players)
+        context.insert(game)
+        let firstRound = GameRules.createRound(in: game)
+        let ids = firstRound.orderedParticipants.map(\.id)
+        for hand in LevelDefinition.all {
+            let input: [String] = switch hand.number {
+            case 1: Array(repeating: String(Int.max), count: players.count)
+            case 2: ["1", "1", "2"]
+            default: ["0", "0", "0"]
+            }
+            let values = Dictionary(uniqueKeysWithValues: zip(ids, input))
+            guard let scores = GameRules.parsedScores(for: ids, values: values) else {
+                throw Failure(message: "Accepted score values failed to parse")
+            }
+            try GameRules.save(scores: scores, for: hand.number, in: firstRound, context: context)
+        }
+        let secondRound = GameRules.createRound(in: game)
+        let ordinary = Dictionary(uniqueKeysWithValues: zip(secondRound.orderedParticipants.map(\.id), [3, 3, 0]))
+        try GameRules.save(scores: ordinary, for: 1, in: secondRound, context: context)
+
+        let readContext = ModelContext(store)
+        guard let savedGame = try readContext.fetch(FetchDescriptor<Game>()).first,
+              let savedFirstRound = savedGame.sortedRounds.first, let savedSecondRound = savedGame.sortedRounds.last,
+              let savedPlayers = savedGame.players else { throw Failure(message: "Missing persisted scores") }
+        let wide = Int128(Int.max)
+        let standings = GameRules.standings(for: savedFirstRound)
+        try check(standings.map(\.total) == [wide + 1, wide + 1, wide + 2] && standings.map(\.rank) == [1, 1, 3],
+                  "Persisted Int.max plus one preserves exact round totals and ties")
+        try check(GameRules.standings(for: savedSecondRound).map(\.total) == [0, 3, 3], "Ordinary active-round totals")
+        let overall = GameRules.gameStandings(for: savedGame)
+        try check(overall.map { $0.0.name } == ["Zoe", "Amy", "Bea"] &&
+                  overall.map { $0.1 } == [wide + 2, wide + 4, wide + 4] && overall.map { $0.2 } == [1, 2, 2],
+                  "Overall totals span both rounds and retain tied ranks")
+
+        savedGame.completedAt = .now
+        try readContext.save()
+        let records = LifetimeRecords(players: savedPlayers, games: [savedGame])
+        try check(records.gameWinsRecord.holders == ["Zoe"] &&
+                  records.bestSingleRoundRecord == RecordResult(holders: ["Amy", "Bea"], detail: "\(wide + 1) points"),
+                  "Personal Records keeps exact wide points and counts the partial final round only toward the game")
+        let correction = PersonalScoreTarget(round: savedFirstRound, hand: 2, purpose: .completedCorrection)
+        let firstRoundIDs = savedFirstRound.orderedParticipants.map(\.id)
+        let corrected = Dictionary(uniqueKeysWithValues: zip(firstRoundIDs, [0, 1, 4]))
+        try check(correction.isAvailable, "Completed personal hand accepts a historical correction")
+        try GameRules.save(scores: corrected, for: correction.hand, in: savedFirstRound, context: readContext)
+        let correctedOverall = GameRules.gameStandings(for: savedGame)
+        try check(correctedOverall.map { $0.1 } == [wide + 3, wide + 4, wide + 4] &&
+                  correctedOverall.map { $0.0.name } == ["Amy", "Bea", "Zoe"] &&
+                  records.gameWinsRecord.holders == ["Amy"] &&
+                  records.bestSingleRoundRecord == RecordResult(holders: ["Amy"], detail: "\(Int.max) points"),
+                  "Completed standings and Records recompute the exact result after correcting an earlier round")
+        print("Personal standings overflow and historical correction checks passed")
     }
 }

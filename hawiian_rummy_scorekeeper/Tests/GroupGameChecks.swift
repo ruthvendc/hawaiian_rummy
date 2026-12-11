@@ -1460,6 +1460,23 @@ struct GroupGameChecks {
                   fixture.transport.records[owner.receiptID(for: delete)] == nil,
                   "A rejected delete preserves the header, scores, and previous receipts")
 
+        let directory = try temporaryJournalDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let local = try journalGame(in: directory, fixture: fixture, gameID: create.gameID)
+        let scoring = GroupGameScoring(hasGroup: { true }, load: {
+            let result = try await owner.loadWithAccess(create.gameID)
+            return .init(game: result.game, access: result.access, scorekeeperName: nil)
+        }, perform: owner.perform, journal: { local })
+        scoring.online = true
+        await scoring.refresh()
+        let recordsBeforeRejection = Set(fixture.transport.records.keys)
+        fixture.transport.beforeSave = { throw CKError(.limitExceeded) }
+        await scoring.delete(from: current.header.version)
+        try check(scoring.changeIssue == GroupGameError.deletionTooLarge.errorDescription &&
+                  !scoring.isDeleted && !scoring.hasRetryRequest && scoring.detail?.game == current &&
+                  Set(fixture.transport.records.keys) == recordsBeforeRejection,
+                  "Manage Game reports the delete limit and leaves the scorecard, tombstone state, and children intact")
+
         let lateScore = change(current, .saveHand(round: 1, hand: scored(2, points: 6, current)))
         fixture.transport.beforeSave = {
             fixture.transport.afterSave = { throw GroupAtomicWriteError.unconfirmed(CKError(.networkFailure)) }

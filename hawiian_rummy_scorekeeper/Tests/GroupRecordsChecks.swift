@@ -93,8 +93,16 @@ enum GroupRecordsChecks {
         let highID = game(21, players: [a, b], rounds: [([4, 0], 7, 1)])
         let later = game(22, players: [a, b], rounds: [([0, 4], 7, 2)])
         let equalTimes = try calculate([later, highID, lowID])
-        try check(equalTimes.statistics[.longestStreak] == .record(.count(1), holders: [a.playerID, b.playerID]),
-                  "Equal timestamps across games use game ID before round number")
+        let reversedEqualTimes = try calculate([lowID, highID, later])
+        try check(equalTimes == reversedEqualTimes && equalTimes.statistics[.longestStreak] == .unavailable(.roundChronology),
+                  "Equal timestamps across games withhold the streak regardless of input order")
+        let distinctHigh = game(21, players: [a, b], rounds: [([4, 0], 7, 0)])
+        let distinctTimes = try calculate([later, distinctHigh, lowID])
+        try check(distinctTimes.statistics[.longestStreak] == .record(.count(2), holders: [a.playerID]) &&
+                  RecordsCategory.allCases.filter { $0 != .longestStreak }.allSatisfy {
+                      equalTimes.statistics[$0] == distinctTimes.statistics[$0]
+                  } && equalTimes.playerNames == distinctTimes.playerNames,
+                  "Unambiguous chronology restores the streak without changing other categories or player labels")
         let oneGame = game(23, players: [a, b], rounds: [([0, 4], 7, 1), ([4, 0], 7, 1)], reverseRounds: true)
         let sameTimeWithinGame = try calculate([game(24, players: [a, b], rounds: [([0, 4], 7, 2)]), oneGame])
         try check(sameTimeWithinGame.statistics[.longestStreak] == .record(.count(1), holders: [a.playerID, b.playerID]),

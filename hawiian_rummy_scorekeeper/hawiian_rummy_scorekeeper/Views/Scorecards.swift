@@ -12,7 +12,7 @@ private struct RoundResultsView: View {
                     Text("\(standing.rank). \(standing.participant.displayName)")
                     Spacer()
                     if standing.isLeader { LeaderBadge() }
-                    Text("\(standing.total)").monospacedDigit().bold()
+                    Text(String(standing.total)).monospacedDigit().bold()
                 }
             }
         }
@@ -45,7 +45,7 @@ struct OverallStandingsView: View {
                     Text("\(rank). \(player.name)")
                     Spacer()
                     if rank == 1 { LeaderBadge() }
-                    Text("\(total)").monospacedDigit().bold()
+                    Text(String(total)).monospacedDigit().bold()
                 }
             }
         }
