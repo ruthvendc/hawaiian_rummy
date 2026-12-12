@@ -94,12 +94,16 @@ The app owner's wife's iPad is no longer available for development testing. Use 
 
 Use disposable Groups data for new tests. Preserve the original `Game-Verification-3B1` conflict from November 28, 2026 at 12:52 PM, along with existing app installations and journals.
 
-### Production pending
+### Production release checklist
 
-1. After approval, deploy the CloudKit schema to Production. Confirm public `GroupV1` has the same read-only client permissions as Development. Create the same marker in the Production Public database’s `_defaultZone` and set `name` to `Production`. Create it separately because schema deployment copies record types, fields, and indexes while Development records stay in Development. [Apple CloudKit schema deployment](https://developer.apple.com/documentation/cloudkit/deploying-an-icloud-container-s-schema)
-2. Refresh the App Store distribution profile to authorize `InProcessShareAccessRequests`. Verify that the exported build carries that value and the signed `com.apple.developer.icloud-container-environment` entitlement is `Production` for the existing container.
-3. After upload approval, run one TestFlight acceptance session. Confirm an in-place upgrade preserves existing personal history and can save a new personal score. Use a disposable Production group to verify invitation delivery on cold launch and while the app is running, then save one shared hand offline and confirm it syncs to both accounts after reconnecting.
-4. Before App Store submission, confirm and publish the updated repository privacy policy and review the App Store Connect privacy answers against the app's actual data practices. Distribution and publication require separate approval. [Repository privacy policy](hawiian_rummy_scorekeeper/privacy/PRIVACY.md) · [Apple App Store privacy details](https://developer.apple.com/app-store/app-privacy-details/)
+- [x] Deploy the CloudKit Development schema to Production.
+- [x] Create and retrieve the Production environment marker in CloudKit Console. Record `HawaiianRummy-Groups-Environment-v1` is a `GroupV1` record in the Production Public database’s `_defaultZone`, with String field `name` set to `Production`.
+- [x] Verify Production public `GroupV1` permissions in CloudKit Console. Only `_world` has Read. Neither `_icloud` nor `_creator` has a grant on this record type.
+- [x] Verify Apple Distribution signing and App Store provisioning on the prior local export, including the Production CloudKit environment and `InProcessShareAccessRequests`. Recheck the effective signed entitlements on the final 2.0 export.
+- [x] Complete invitation presentation and manual acceptance. The native **Share Invitation** action shares the original iCloud URL and includes the group name and descriptive message. Messages controls the received link card.
+- [ ] Prepare the final 2.0 TestFlight candidate. This checkout is at build 8. Increment to build 9 in Xcode, archive and verify the signed artifact, then obtain upload approval.
+- [ ] Run the Production TestFlight smoke test after upload. Confirm an in-place upgrade preserves personal history and can save a new personal score. With a disposable Production group and two separate Apple Accounts, verify invitation delivery on cold launch and while the app is running, complete owner approval, then save one shared hand offline and confirm it syncs to both accounts after reconnecting.
+- [ ] Before App Store submission, confirm and publish the updated repository privacy policy and review the App Store Connect privacy answers against the app's actual data practices. Distribution and publication require separate approval. [Repository privacy policy](hawiian_rummy_scorekeeper/privacy/PRIVACY.md) · [Apple App Store privacy details](https://developer.apple.com/app-store/app-privacy-details/)
 
 ## Project Structure
 

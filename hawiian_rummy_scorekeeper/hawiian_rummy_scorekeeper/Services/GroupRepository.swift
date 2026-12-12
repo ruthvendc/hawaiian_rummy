@@ -5,6 +5,9 @@ import Observation
 import OSLog
 #endif
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct GroupDetails {
     let group: GroupSummary
@@ -242,6 +245,9 @@ struct GroupRepository {
 
         let share = CKShare(rootRecord: root)
         share[CKShare.SystemFieldKey.title] = name
+        #if canImport(UIKit)
+        share[CKShare.SystemFieldKey.thumbnailImageData] = UIImage(resource: .groupInvitationIcon).pngData()
+        #endif
         share.publicPermission = .none
         share.allowsAccessRequests = true
 

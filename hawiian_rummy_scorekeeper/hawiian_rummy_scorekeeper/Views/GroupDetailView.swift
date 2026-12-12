@@ -28,8 +28,18 @@ struct GroupDetailView: View {
                 Section {
                     SectionIntroCard(title: group.name, subtitle: group.isOwner ? "You own this group" : "You’re a member", icon: "person.3.fill")
                         .listRowBackground(Color.clear)
-                    if let url = details?.invitationURL {
-                        ShareLink(item: url) { Label("Share Invitation Link", systemImage: "square.and.arrow.up") }
+                    if let details, let url = details.invitationURL {
+                        ShareLink(
+                            item: url,
+                            message: Text("""
+                                You're invited to join \(details.group.name) in Hawaiian Rummy Scorekeeper!
+
+                                Tap the "Shared Item" link to request access to our group.
+                                """),
+                            preview: SharePreview(details.group.name, icon: Image(.groupInvitationIcon))
+                        ) {
+                            Label("Share Invitation", systemImage: "square.and.arrow.up")
+                        }
                         Text("The owner must approve anyone who requests access.")
                             .font(.footnote).foregroundStyle(.secondary)
                     } else if details != nil {
