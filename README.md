@@ -90,7 +90,7 @@ Groups verifies the environment selected by the signed app before opening its lo
 
 ### Test devices and fixtures
 
-The app owner's wife's iPad is no longer available for development testing. Use his iPhone and Xcode simulator for routine UI testing. Final Production acceptance across two iCloud accounts requires a suitable second physical device or a TestFlight participant using a separate account.
+The app owner's wife's iPad is no longer available for development testing. Use his iPhone and Xcode simulator for routine UI testing. Verifying Production group invitations and sync across accounts requires two separate Apple Accounts and suitable physical devices.
 
 Use disposable Groups data for new tests. Preserve the original `Game-Verification-3B1` conflict from November 28, 2026 at 12:52 PM, along with existing app installations and journals.
 
@@ -101,8 +101,8 @@ Use disposable Groups data for new tests. Preserve the original `Game-Verificati
 - [x] Verify Production public `GroupV1` permissions in CloudKit Console. Only `_world` has Read. Neither `_icloud` nor `_creator` has a grant on this record type.
 - [x] Verify Apple Distribution signing and App Store provisioning on the prior local export, including the Production CloudKit environment and `InProcessShareAccessRequests`. Recheck the effective signed entitlements on the final 2.0 export.
 - [x] Complete invitation presentation and manual acceptance. The native **Share Invitation** action shares the original iCloud URL and includes the group name and descriptive message. Messages controls the received link card.
-- [ ] Prepare the final 2.0 TestFlight candidate. This checkout is at build 8. Increment to build 9 in Xcode, archive and verify the signed artifact, then obtain upload approval.
-- [ ] Run the Production TestFlight smoke test after upload. Confirm an in-place upgrade preserves personal history and can save a new personal score. With a disposable Production group and two separate Apple Accounts, verify invitation delivery on cold launch and while the app is running, complete owner approval, then save one shared hand offline and confirm it syncs to both accounts after reconnecting.
+- [ ] Prepare the final 2.0 App Store submission build. This checkout is at build 8. Archive and verify the signed artifact, then obtain upload approval.
+- **Skipped by the application owner.** Production TestFlight smoke testing was intentionally skipped for 2.0 in favor of proceeding directly to App Store submission. The planned TestFlight checks for in-place upgrade, cross-account invitations and owner approval, and offline scoring sync were not performed.
 - [ ] Before App Store submission, confirm and publish the updated repository privacy policy and review the App Store Connect privacy answers against the app's actual data practices. Distribution and publication require separate approval. [Repository privacy policy](hawiian_rummy_scorekeeper/privacy/PRIVACY.md) · [Apple App Store privacy details](https://developer.apple.com/app-store/app-privacy-details/)
 
 ## Project Structure
