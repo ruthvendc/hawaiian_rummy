@@ -6,7 +6,12 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		0F52B15D9512490ABBF0DA01 /* privacy/PRIVACY.md in Resources */ = {isa = PBXBuildFile; fileRef = 0F52B15D9512490ABBF0DA02 /* privacy/PRIVACY.md */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXFileReference section */
+		0F52B15D9512490ABBF0DA02 /* privacy/PRIVACY.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; path = privacy/PRIVACY.md; sourceTree = "<group>"; };
 		630A5868301D64930034F33B /* hawiian_rummy_scorekeeper.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = hawiian_rummy_scorekeeper.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -33,6 +38,7 @@
 			isa = PBXGroup;
 			children = (
 				630A586A301D64930034F33B /* hawiian_rummy_scorekeeper */,
+				0F52B15D9512490ABBF0DA02 /* privacy/PRIVACY.md */,
 				630A5869301D64930034F33B /* Products */,
 			);
 			sourceTree = "<group>";
@@ -120,6 +126,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				0F52B15D9512490ABBF0DA01 /* privacy/PRIVACY.md in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -267,7 +274,7 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CODE_SIGN_ENTITLEMENTS = CloudKitProbeDebug.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 10;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = AppInfoDebug.plist;
@@ -302,7 +309,7 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CODE_SIGN_ENTITLEMENTS = hawiian_rummy_scorekeeper/hawiian_rummy_scorekeeper.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 8;
+				CURRENT_PROJECT_VERSION = 10;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = AppInfo.plist;

@@ -13,6 +13,7 @@ struct GroupsFoundationChecks {
         let owned = GroupSummary(id: UUID(), zoneOwner: "owner", name: "Crane Family", isOwner: true)
         let joined = GroupSummary(id: UUID(), zoneOwner: "remote", name: owned.name, isOwner: false)
         let other = GroupSummary(id: UUID(), zoneOwner: "other", name: "Other family", isOwner: true)
+        try privacyDataChecks(in: directory, group: owned)
         let link = try require(
             GroupsModel.invitationURL(from: "  https://www.icloud.com/share/test  "),
             "Valid invitation link"

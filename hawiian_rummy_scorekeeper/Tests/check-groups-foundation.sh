@@ -9,6 +9,8 @@ trap 'rm -rf "$output_dir"' EXIT
 xcrun --sdk macosx swiftc -D DEBUG -default-isolation MainActor \
     -target "$(uname -m)-apple-macosx26.0" \
     "$source_dir/Models/GameModels.swift" \
+    "$source_dir/Services/AppDataExport.swift" \
+    "$source_dir/Services/PersonalHistoryDeletion.swift" \
     "$source_dir/Models/GroupGame.swift" \
     "$source_dir/Models/GroupModels.swift" \
     "$source_dir/Models/PlayerName.swift" \
@@ -32,6 +34,7 @@ xcrun --sdk macosx swiftc -D DEBUG -default-isolation MainActor \
     "$source_dir/Services/GroupRecordsAdapter.swift" \
     "$source_dir/Services/GroupGameSetupModel.swift" \
     "$project_dir/Tests/GroupsFoundationChecks.swift" \
+    "$project_dir/Tests/PrivacyDataChecks.swift" \
     "$project_dir/Tests/GroupManagementChecks.swift" \
     "$project_dir/Tests/GroupDiscoveryChecks.swift" \
     "$project_dir/Tests/GroupNetworkPathChecks.swift" \

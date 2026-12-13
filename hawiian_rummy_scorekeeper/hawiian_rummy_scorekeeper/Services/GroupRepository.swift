@@ -54,7 +54,9 @@ struct GroupDetails {
                 participant.acceptanceStatus == .accepted ? "Member" : "Invited"
             let fallback = participant.role == .owner ? "Group Owner" :
                 participant.acceptanceStatus == .accepted ? "Member" : "Invited Member"
-            let name = displayName(for: participant)
+            // Only explicitly entered names are safe to persist. Apple identity names
+            // are for live display and may come from Extended Share Access.
+            let name = memberDisplayNames[participant.participantID]
             return CachedGroupDetails.Member(
                 id: participant.participantID,
                 name: name.map { isYou ? "\($0) (You)" : $0 } ?? (isYou ? "You" : fallback),

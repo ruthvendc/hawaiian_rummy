@@ -1990,3 +1990,164 @@ final class GroupsModel {
         }
     }
 }
+
+extension GroupsModel {
+    func exportData() async throws -> AppDataExport.Groups {
+        guard let namespace = recordsNamespace else { return .unavailable }
+        let session = accountGeneration
+        let account = namespace.account
+        func verifySession() throws {
+            try Task.checkCancellation()
+            guard session == accountGeneration, recordsNamespace == namespace else {
+                throw GroupRepositoryError.accountChanged
+            }
+        }
+
+        let discovery: GroupDiscoveryResult
+        do {
+            try await repository.verifyAccount(account)
+            discovery = try await repository.discoverGroups()
+        } catch GroupRepositoryError.accountChanged {
+            throw GroupRepositoryError.accountChanged
+        } catch {
+            try verifySession()
+            return .unavailable
+        }
+        try verifySession()
+
+        var result = AppDataExport.Groups()
+        var omissions = AppDataExport.Groups.Omission.discovery(discovery)
+        var journalFailed = false
+        let byID = Dictionary(grouping: discovery.groups, by: \.id)
+        let entries: [GroupGameJournal.Entry]
+        do {
+            entries = try openScoringJournal().entries(in: namespace) { journalFailed = true }
+        } catch {
+            entries = []
+            journalFailed = true
+        }
+
+        var loaded: [(GroupSummary, AppDataExport.SharedGroup)] = []
+        for group in discovery.groups {
+            try verifySession()
+            guard byID[group.id]?.count == 1 else {
+                omissions.insert(.duplicateGroup)
+                continue
+            }
+            guard permitsGroup(group.scope, namespace: namespace) else {
+                omissions.insert(.membership)
+                continue
+            }
+            do {
+                let details = try await repository.details(for: group, account: account)
+                let names = await repository.loadMemberDisplayNames(in: details, account: account)
+                if names.memberNamesUnavailable { omissions.insert(.memberNames) }
+                let memberNames: [AppDataExport.SharedGroup.MemberName] = ([details.share.owner] + details.members)
+                    .compactMap { member in
+                        guard let name = names.memberDisplayNames[member.participantID] else { return nil }
+                        return .init(name: name, role: member.role == .owner ? "Owner" : "Member",
+                                     isYou: details.isCurrentUser(member))
+                    }
+                let contents = try await repository.roster(for: group, account: account).contents()
+                let store = repository.games(for: group, account: account)
+                let headers = try await repository.gameHistory(for: group, account: account)
+                var games: [AppDataExport.SharedGame] = []
+                for header in headers {
+                    try verifySession()
+                    do {
+                        let game = try await store.loadWithAccess(header.id)
+                        games.append(.init(game.game, access: game.access))
+                    } catch {
+                        // This game's history is unavailable. The group's final authorization
+                        // check still applies to every record that could be read.
+                        guard let omission = AppDataExport.Groups.Omission.game(error) else { throw error }
+                        try verifySession()
+                        omissions.insert(omission)
+                    }
+                }
+                let gameIDs = Set(games.map(\.id))
+                let pending = entries.filter { $0.isEligible && $0.scope.matches(group) && gameIDs.contains($0.scope.gameID) }
+                    .sorted { $0.scope.gameID.uuidString < $1.scope.gameID.uuidString }
+                    .flatMap { entry in
+                        entry.operations.sorted { $0.sequence < $1.sequence }.compactMap {
+                            AppDataExport.PendingChange(gameID: entry.scope.gameID, operation: $0)
+                        }
+                    }
+                let roster = contents.players.map {
+                    AppDataExport.Player(id: $0.id, name: $0.displayName, createdAt: nil, retiredAt: $0.retiredAt)
+                }
+                loaded.append((group, .init(scope: group.scope, id: group.id, name: details.group.name,
+                                            yourRole: contents.access.role.rawValue, roster: roster, games: games,
+                                            pendingLocalChanges: pending, memberDisplayNames: memberNames)))
+            } catch GroupRepositoryError.accountChanged {
+                throw GroupRepositoryError.accountChanged
+            } catch {
+                try verifySession()
+                if (error as? GroupRosterError) == .accessLost || Self.isAccessLoss(error) {
+                    omissions.insert(.membership)
+                } else if (error as? GroupRosterError) == .reservationMismatch {
+                    omissions.insert(.inconsistentRoster)
+                } else {
+                    omissions.insert(.groupRecords)
+                }
+            }
+        }
+
+        // Recheck groups after loading all records. A failed check must not fall back to cached access.
+        for (group, record) in loaded {
+            try verifySession()
+            do {
+                _ = try await repository.roster(for: group, account: account).authorize()
+                if permitsGroup(group.scope, namespace: namespace) { result.confirmed.append(record) }
+                else { omissions.insert(.membership) }
+            } catch GroupRepositoryError.accountChanged {
+                throw GroupRepositoryError.accountChanged
+            } catch {
+                try verifySession()
+                omissions.insert(.membership)
+            }
+        }
+        do {
+            try await repository.verifyAccount(account)
+        } catch GroupRepositoryError.accountChanged {
+            throw GroupRepositoryError.accountChanged
+        } catch {
+            try verifySession()
+            return .unavailable
+        }
+        try verifySession()
+        let permitted = Set(loaded.map(\.0).filter { permitsGroup($0.scope, namespace: namespace) }.map(\.id))
+        let count = result.confirmed.count
+        result.confirmed.removeAll { !permitted.contains($0.id) }
+        if result.confirmed.count != count { omissions.insert(.membership) }
+        result.isIncomplete = !omissions.isEmpty || journalFailed
+        result.notices = AppDataExport.Groups.Omission.allCases.filter { omissions.contains($0) }.map(\.notice)
+        if journalFailed { result.notices.append("Some pending changes on this device could not be read.") }
+        if result.confirmed.contains(where: { !$0.pendingLocalChanges.isEmpty }) {
+            result.notices.append("Pending group changes are listed separately from confirmed scores.")
+        }
+        return result
+    }
+
+    func recheckExportAccess(_ scopes: Set<GroupSummary.Scope>, session: UUID) async throws {
+        guard !scopes.isEmpty else { return }
+        guard session == accountGeneration, let namespace = recordsNamespace else {
+            throw GroupRepositoryError.accountChanged
+        }
+        try await repository.verifyAccount(namespace.account)
+        let current = try await repository.discoverGroups().groups
+        for scope in scopes {
+            try Task.checkCancellation()
+            guard let group = current.first(where: { $0.scope == scope }),
+                  permitsGroup(scope, namespace: namespace) else {
+                throw GroupRepositoryError.groupScopeUnavailable
+            }
+            _ = try await repository.roster(for: group, account: namespace.account).authorize()
+        }
+        try await repository.verifyAccount(namespace.account)
+        guard session == accountGeneration, recordsNamespace == namespace,
+              scopes.allSatisfy({ permitsGroup($0, namespace: namespace) }) else {
+            throw GroupRepositoryError.accountChanged
+        }
+    }
+}

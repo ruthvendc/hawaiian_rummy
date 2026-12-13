@@ -61,6 +61,7 @@ struct HomeView: View {
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
                     }
+                    PrivacyDataSection(groups: groups)
                     #if DEBUG
                     if ProcessInfo.processInfo.arguments.contains("-ShowCloudKitProbe") {
                         Button("CloudKit Sharing Probe") {
