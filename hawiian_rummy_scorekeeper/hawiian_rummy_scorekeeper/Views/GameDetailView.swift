@@ -54,16 +54,9 @@ struct GameDetailView: View {
         .sheet(item: $scoreTarget) { target in
             ScoreEntryView(target: target)
         }
-        .alert("Rename Game", isPresented: $showingRename) {
-            TextField("Game name", text: $renamedTitle)
-            Button("Cancel", role: .cancel) { }
-            Button("Save") {
-                let title = renamedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !title.isEmpty else { return }
-                game.title = title
-                saveChanges()
-            }
-            .disabled(renamedTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .gameRenameAlert(isPresented: $showingRename, title: $renamedTitle) { title in
+            game.title = title
+            saveChanges()
         }
         .confirmationDialog("End this game?", isPresented: $showEndConfirmation, titleVisibility: .visible) {
             Button("End Game", role: .destructive) {
@@ -114,6 +107,19 @@ struct GameDetailView: View {
         } catch {
             context.rollback()
             showingSaveError = true
+        }
+    }
+}
+
+extension View {
+    func gameRenameAlert(isPresented: Binding<Bool>, title: Binding<String>, save: @escaping (String) -> Void) -> some View {
+        alert("Rename Game", isPresented: isPresented) {
+            TextField("Game name", text: title)
+            Button("Cancel", role: .cancel) { }
+            Button("Save") {
+                if let name = Game.normalizedTitle(title.wrappedValue) { save(name) }
+            }
+            .disabled(Game.normalizedTitle(title.wrappedValue) == nil)
         }
     }
 }

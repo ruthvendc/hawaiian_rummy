@@ -2,6 +2,21 @@ import CloudKit
 import SwiftUI
 import SwiftData
 
+struct GameNameSection: View {
+    @Binding var title: String
+
+    var body: some View {
+        Section {
+            TextField("Game name", text: $title)
+                .accessibilityLabel("Game name")
+        } header: {
+            Text("Game")
+        } footer: {
+            Text("Optional: Tap to rename this game.")
+        }
+    }
+}
+
 struct NewGameView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
@@ -140,14 +155,7 @@ struct NewGameView: View {
 
     @ViewBuilder
     private var personalSections: some View {
-        Section {
-            TextField("Game name", text: titleBinding)
-                .accessibilityLabel("Game name")
-        } header: {
-            Text("Game")
-        } footer: {
-            Text("Optional: Tap to rename this game.")
-        }
+        GameNameSection(title: titleBinding)
         Section("Select Players") {
             Text("Select players in scoring order.")
                 .font(.footnote.weight(.medium))
@@ -242,8 +250,8 @@ struct NewGameView: View {
             }
             return
         }
-        let trimmedTitle = (customTitle ?? suggestedTitle).trimmingCharacters(in: .whitespacesAndNewlines)
-        let game = Game(title: trimmedTitle.isEmpty ? suggestedTitle : trimmedTitle, players: selection)
+        let title = Game.titleForCreation(customTitle, suggestedTitle: suggestedTitle)
+        let game = Game(title: title, players: selection)
         context.insert(game)
         _ = GameRules.createRound(in: game)
         do {

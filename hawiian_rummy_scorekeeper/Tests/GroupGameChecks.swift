@@ -5,6 +5,14 @@ import SwiftData
 @main
 struct GroupGameChecks {
     static func main() async throws {
+        try await groupGameNaming()
+        try await renameWithOpenScoreDrafts()
+        try await renameRacingPreparedScore()
+        try await renameRacingAmbiguousScoreRetry()
+        if CommandLine.arguments.contains("--naming") {
+            print("Game naming checks passed (simulated CloudKit transport).")
+            return
+        }
         try RecordsPresentationChecks.run()
         try GroupRecordsChecks.run()
         try await GroupRecordsHistoryChecks.run()
@@ -33,6 +41,184 @@ struct GroupGameChecks {
         try await retryVerificationPreflight()
         try await historyAndSelection()
         print("Group game checks passed (simulated CloudKit transport).")
+    }
+
+    private static func groupGameNaming() async throws {
+        let fixture = Fixture()
+        let owner = fixture.games(.owner, account: "owner")
+        let member = fixture.games(.editor, account: "member")
+        let other = fixture.games(.editor, account: "other", participantID: "other-participant")
+        let reader = fixture.games(.reader, account: "member")
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let suggested = Game.defaultTitle(for: date)
+        let name = Game.titleForCreation(" \n Family Night \t", suggestedTitle: suggested)
+        let first = GroupGameOperation.create(groupID: fixture.id, gameID: UUID(), playerIDs: fixture.playerIDs, title: name)
+        let firstReceipt = try await member.perform(first)
+        try check(try await member.perform(first) == firstReceipt, "Named creation recovers the original receipt")
+        let active = try await owner.load(first.gameID)
+        try check(active.header.title == "Family Night", "The custom name syncs to the other account")
+
+        let blank = Game.titleForCreation(" \n\t ", suggestedTitle: suggested)
+        let second = GroupGameOperation.create(groupID: fixture.id, gameID: UUID(), playerIDs: fixture.playerIDs, title: blank)
+        _ = try await member.perform(second)
+        let secondGame = try await other.load(second.gameID)
+        let numbered = Game.nextDefaultTitle(for: date, existingTitles: [name, blank])
+        try check(secondGame.header.title == suggested && Game.titleForCreation(nil, suggestedTitle: numbered) == "\(suggested) · Game 2",
+                  "Group and personal creation share blank fallback and numbered default names")
+        let personal = Game(title: name, players: [])
+        personal.title = try require(Game.normalizedTitle("  New personal name  "), "The personal rename is valid")
+        try check(personal.title == "New personal name" && Game.normalizedTitle("\n \t") == nil,
+                  "Personal rename still trims input and rejects blank names")
+
+        let legacy = fixture.creation()
+        _ = try await member.perform(legacy)
+        let legacyGame = try await owner.load(legacy.gameID)
+        let legacyAction = try JSONEncoder().encode(legacy.action)
+        let encodedHeader = try JSONEncoder().encode(legacyGame.header)
+        try check(legacyGame.header.title == nil &&
+                  (try JSONDecoder().decode(GroupGameHeader.self, from: encodedHeader)).title == nil &&
+                  !String(decoding: legacyAction, as: UTF8.self).contains("title"),
+                  "Legacy headers decode without a title and legacy creation fingerprints keep their original payload")
+        let legacyHand = scored(1, points: 5, legacyGame)
+        _ = try await member.perform(change(legacyGame, .saveHand(round: 1, hand: legacyHand)))
+        let scoredLegacy = try await owner.load(legacy.gameID)
+        try check(scoredLegacy.header.title == nil && scoredLegacy.rounds.first?.hands == [legacyHand],
+                  "An unnamed legacy game stays playable")
+        _ = try await owner.perform(change(scoredLegacy, .rename(title: "Legacy Game")))
+        let namedLegacy = try await member.load(legacy.gameID)
+        try check(namedLegacy.header.title == "Legacy Game" && namedLegacy.rounds == scoredLegacy.rounds,
+                  "The first rename of an unnamed game preserves its existing scores")
+
+        _ = try await owner.perform(change(active, .reassignScorekeeper(participantKey: fixture.scorekeeperKey("other-participant"))))
+        let reassigned = try await other.load(first.gameID)
+        let rename = change(reassigned, .rename(title: "  Finals Night  "))
+        try await expect(GroupGameError.renameNotAuthorized, "An unrelated member cannot rename even as scorekeeper") {
+            _ = try await other.perform(rename)
+        }
+        try await expect(GroupRosterError.notAuthorized, "A creator with read-only permission cannot write") {
+            _ = try await reader.perform(rename)
+        }
+        var membershipChecks = 0
+        let revoked = fixture.games {
+            membershipChecks += 1
+            guard membershipChecks == 1 else { throw GroupRosterError.accessLost }
+            return try await member.authorize()
+        }
+        let beforeRevocation = fixture.transport.commits
+        try await expect(GroupRosterError.accessLost, "Rename rechecks membership before writing") {
+            _ = try await revoked.perform(rename)
+        }
+        try check(fixture.transport.commits == beforeRevocation, "A revoked member writes neither the title nor a receipt")
+        try await expect(GroupGameError.invalidTitle, "The mutation rejects a blank rename") {
+            _ = try await member.perform(change(reassigned, .rename(title: " \n ")))
+        }
+        let renamed = try await member.perform(rename)
+        let activeReadback = try await other.load(first.gameID)
+        try check(activeReadback.header.title == "Finals Night" && activeReadback.header.scorekeeperKey == reassigned.header.scorekeeperKey,
+                  "An approved creator can rename after reassignment without changing the scorekeeper")
+        try await expect(GroupGameError.notScorekeeper, "Creator naming access does not grant scoring access") {
+            _ = try await member.perform(change(activeReadback, .complete))
+        }
+
+        let hand = scored(1, points: 4, activeReadback)
+        fixture.transport.beforeSave = {
+            _ = try await other.perform(change(activeReadback, .saveHand(round: 1, hand: hand)))
+        }
+        try await expect(GroupGameError.staleGame, "Rename cannot overwrite a concurrent scoring write") {
+            _ = try await owner.perform(change(activeReadback, .rename(title: "Stale name")))
+        }
+        let scoredGame = try await owner.load(first.gameID)
+        try check(scoredGame.header.title == "Finals Night" && scoredGame.rounds[0].hands == [hand],
+                  "The concurrent score and last saved name both survive")
+        _ = try await other.perform(change(scoredGame, .complete))
+        let finished = try await owner.load(first.gameID)
+        _ = try await member.perform(change(finished, .rename(title: "Completed by the group")))
+        let renamedByCreator = try await owner.load(first.gameID)
+        try check(renamedByCreator.header.title == "Completed by the group" && renamedByCreator.rounds == finished.rounds,
+                  "An approved creator can rename their completed game after scorekeeper reassignment")
+        let completedRename = change(renamedByCreator, .rename(title: "Championship"))
+        fixture.transport.afterSave = { throw GroupAtomicWriteError.unconfirmed(CKError(.networkFailure)) }
+        let completedReceipt = try await owner.perform(completedRename)
+        let recoveredCompleted = try await owner.perform(completedRename)
+        let recoveredActive = try await member.perform(rename)
+        try check(recoveredCompleted == completedReceipt && recoveredActive == renamed,
+                  "Active and completed rename receipts remain recoverable after later writes")
+        let completed = try await other.load(first.gameID)
+        let headers = fixture.transport.records.values.filter { GroupGameStore.gameUUID($0.record.recordID) != nil }
+        let history = try await other.list { Array(headers) }
+        try check(history.first { $0.id == first.gameID }?.title == "Championship" && completed.header.title == "Championship" &&
+                  completed.header.status == .completed && completed.header.completedAt == finished.header.completedAt &&
+                  completed.header.participants == finished.header.participants && completed.header.creatorKey == finished.header.creatorKey &&
+                  completed.header.scorekeeperKey == finished.header.scorekeeperKey && completed.header.roundCount == finished.header.roundCount &&
+                  completed.rounds == finished.rounds && completed.standings().map(\.total) == finished.standings().map(\.total) &&
+                  completed.standings().map(\.rank) == finished.standings().map(\.rank),
+                  "The owner can rename a completed game and other accounts see the same scores, snapshots, and results")
+        try await expect(GroupGameError.invalidTransition, "Completed scores remain immutable after renaming") {
+            _ = try await other.perform(change(completed, .saveHand(round: 1, hand: scored(1, points: 8, completed))))
+        }
+        _ = try await owner.perform(change(completed, .delete))
+        let tombstone = try await fixture.transport.record(for: owner.gameID(first.gameID))
+        try check(tombstone?.record["title"] == nil, "Deletion removes the title and handles rename receipts")
+        _ = try await owner.perform(change(secondGame, .cancel))
+        let cancelled = try await owner.load(second.gameID)
+        _ = try await owner.perform(change(cancelled, .rename(title: "Cancelled meetup")))
+        let renamedCancelled = try await member.load(second.gameID)
+        try check(renamedCancelled.header.title == "Cancelled meetup" && renamedCancelled.header.cancelledAt == cancelled.header.cancelledAt,
+                  "The owner can rename a cancelled game while preserving its status")
+    }
+
+    private static func renameWithOpenScoreDrafts() async throws {
+        let fixture = Fixture()
+        let member = fixture.games(.editor, account: "member")
+        let owner = fixture.games(.owner, account: "owner")
+        let create = fixture.creation()
+        _ = try await member.perform(create)
+        let initial = try await member.load(create.gameID)
+        _ = try await member.perform(change(initial, .saveHand(round: 1, hand: scored(1, points: 1, initial))))
+        let directory = try temporaryJournalDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = try journalGame(in: directory, fixture: fixture, gameID: create.gameID)
+        let scoring = GroupGameScoring(hasGroup: { true }, load: {
+            let (game, access) = try await member.loadWithAccess(create.gameID)
+            return .init(game: game, access: access, scorekeeperName: "You")
+        }, perform: member.perform, journal: { journal }, receipt: member.receipt(for:))
+        scoring.online = true
+        await scoring.refresh()
+        scoring.beginScores(round: 1, hand: 2)
+        scoring.updateScore(for: fixture.playerIDs[0], value: "17")
+        scoring.beginCorrection(round: 1, hand: 1)
+        scoring.updateScore(for: fixture.playerIDs[1], value: "23")
+        let version = try require(scoring.renameHeader?.version, "The creator sees Rename while entering scores")
+        let originalDraft = try require(scoring.draft, "The correction draft is open")
+        let suspended = try require(scoring.suspendedEntry, "The original draft is suspended")
+        scoring.online = false
+        let writes = fixture.transport.commits
+        await scoring.rename(to: "Offline rename", from: version)
+        try check(!scoring.canRename && scoring.changeIssue == "Connect to iCloud to rename this game." &&
+                  fixture.transport.commits == writes && (try journal.load())?.operations.isEmpty == true,
+                  "Offline rename gives a connection message and queues no write")
+        scoring.online = true
+        await scoring.refresh()
+        await scoring.rename(to: "Open score entry", from: version)
+        try check(scoring.navigationTitle == "Open score entry" && scoring.draft?.id == originalDraft.id &&
+                  scoring.draft?.values == originalDraft.values && scoring.canSaveDraft &&
+                  scoring.suspendedEntry?.id == suspended.id && scoring.suspendedEntry?.values == suspended.values,
+                  "Rename keeps the visible correction and suspended score-entry values and allows saving")
+        await scoring.saveDraft()
+        try check(scoring.draft?.id == suspended.id && scoring.draft?.values == suspended.values && !scoring.draftNeedsReview,
+                  "Saving the correction resumes the same score-entry draft")
+
+        let current = try await member.load(create.gameID)
+        scoring.online = false
+        scoring.updateScore(for: fixture.playerIDs[1], value: "5")
+        await scoring.saveDraft()
+        let queued = try require(journal.load()?.operations.first, "Offline scoring is still durable")
+        _ = try await owner.perform(change(current, .rename(title: "Renamed on another device")))
+        scoring.online = true
+        await scoring.retry()
+        let later = try require(journal.load(), "The offline score remains in the journal")
+        try check(later.needsReview && later.operations.first?.request == queued.request,
+                  "A concurrent remote rename leaves queued scores intact in the existing review flow")
     }
 
     private static func personalScoresheet() throws {
@@ -1553,7 +1739,7 @@ struct GroupGameChecks {
         }
     }
 
-    private static func change(_ snapshot: GroupGameSnapshot, _ action: GroupGameOperation.Action) -> GroupGameOperation {
+    static func change(_ snapshot: GroupGameSnapshot, _ action: GroupGameOperation.Action) -> GroupGameOperation {
         let header = snapshot.header
         return GroupGameOperation(id: UUID(), groupID: header.groupID, gameID: header.id,
                                   expectedVersion: header.version, action: action)

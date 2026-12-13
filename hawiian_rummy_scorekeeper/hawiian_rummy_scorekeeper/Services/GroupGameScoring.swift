@@ -44,12 +44,13 @@ final class GroupGameScoring {
     private let coordinator: GroupGameSyncCoordinator
     private let makeSyncJob: (GroupGameJournal.Game) -> GroupGameSyncCoordinator.Job
     private let requestSync: () -> Void
+    private let didRename: () -> Void
     private let makeConflictReview: ((GroupGameJournal.Scope) -> GroupGameReviewModel)?
     private var saved: GroupGameJournal.Entry?
     private var journalReadFailed = false
     private var showsLocalScorecard = false
     private var ownerPending: GroupGameOperation?
-    private(set) var awaitingOwnerReadback = false
+    private(set) var awaitingOnlineReadback = false
     private var accessLost = false
     private var isFresh = false
     private var connectionGeneration = UUID()
@@ -91,6 +92,7 @@ final class GroupGameScoring {
         receipt: @escaping (GroupGameOperation) async throws -> GroupGameReceipt? = { _ in nil },
         makeSyncJob: ((GroupGameJournal.Game) -> GroupGameSyncCoordinator.Job)? = nil,
         requestSync: @escaping () -> Void = {},
+        didRename: @escaping () -> Void = {},
         loadCandidates: @escaping () async throws -> [GroupGameScorekeeperCandidate] = { [] },
         gameIsUnavailable: @escaping () -> Bool = { false },
         noteGameUnavailable: @escaping () -> Void = {},
@@ -109,13 +111,14 @@ final class GroupGameScoring {
             }, receipt: receipt, submit: perform)
         }
         self.requestSync = requestSync
+        self.didRename = didRename
         self.loadCandidates = loadCandidates
         self.gameIsUnavailable = gameIsUnavailable
         self.noteGameUnavailable = noteGameUnavailable
         self.makeConflictReview = makeConflictReview
     }
 
-    convenience init(route: GroupGameRoute, groups: GroupsModel) {
+    convenience init(route: GroupGameRoute, groups: GroupsModel, didRename: @escaping () -> Void = {}) {
         let account = groups.scoringAccount ?? groups.account
         let group = route.group
         let reviewScope = { groups.scoringAccount == account ? groups.gameReviewScope(for: route) : nil }
@@ -143,6 +146,7 @@ final class GroupGameScoring {
         }, journal: {
             try groups.gameJournal(for: route, account: account)
         }, coordinator: groups.gameSync, makeSyncJob: groups.gameSyncJob(for:), requestSync: groups.requestGameSync,
+        didRename: didRename,
         loadCandidates: {
             guard hasGroup() else { throw GroupRepositoryError.accountChanged }
             return try await groups.withSharedGroup(group, session: groups.accountGeneration) { repository, account in
@@ -159,9 +163,9 @@ final class GroupGameScoring {
 
     var canView: Bool { !accessLost && hasGroup() }
     var navigationTitle: String {
-        guard canView, let groupName = groupName()?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !groupName.isEmpty else { return "Group Game" }
-        return groupName
+        guard canView else { return "Group Game" }
+        if canPresentOrdinaryGame, canShowGame, let title = detail?.game.header.title { return title }
+        return groupName().flatMap(Game.normalizedTitle) ?? "Group Game"
     }
     var canShowGame: Bool { canView && !gameIsUnavailable() }
     var hasLiveSnapshot: Bool { canShowGame && online && isFresh }
@@ -190,6 +194,15 @@ final class GroupGameScoring {
         hasLiveSnapshot && !isBusy && ownerPending == nil && managementHeader != nil && draft == nil &&
             saved?.operations.isEmpty != false
     }
+    var renameHeader: GroupGameHeader? {
+        guard canPresentOrdinaryGame, canShowGame, let detail,
+              detail.access.canRename(detail.game.header) else { return nil }
+        return detail.game.header
+    }
+    var canRename: Bool {
+        hasLiveSnapshot && !isBusy && ownerPending == nil && renameHeader != nil &&
+            saved?.operations.isEmpty != false
+    }
     var pending: GroupGameOperation? {
         if let ownerPending { return ownerPending }
         guard let head = saved?.operations.first, head.state == .pendingConfirmation else { return nil }
@@ -201,7 +214,7 @@ final class GroupGameScoring {
             saved.map { !coordinator.isRunning($0.scope) } != false
     }
     var awaitingReadback: Bool {
-        if awaitingOwnerReadback { return true }
+        if awaitingOnlineReadback { return true }
         if case .synced = saved?.operations.first?.state { return true }
         return false
     }
@@ -264,7 +277,7 @@ final class GroupGameScoring {
         ownerPending = nil
         loadIssue = nil
         changeIssue = nil
-        awaitingOwnerReadback = false
+        awaitingOnlineReadback = false
         isFresh = false
         isDeleted = false
     }
@@ -346,6 +359,21 @@ final class GroupGameScoring {
         await manage(.reassignScorekeeper(participantKey: key), from: version)
     }
 
+    func rename(to name: String, from version: GroupGameVersion) async {
+        guard let title = Game.normalizedTitle(name), let header = renameHeader else { return }
+        guard online else {
+            changeIssue = "Connect to iCloud to rename this game."
+            return
+        }
+        guard canRename, header.version == version else {
+            changeIssue = "Refresh the game and finish syncing scores before renaming."
+            return
+        }
+        guard title != header.title else { return }
+        await sendOnlineChange(GroupGameOperation(id: UUID(), groupID: header.groupID, gameID: header.id,
+                                                  expectedVersion: version, action: .rename(title: title)))
+    }
+
     func cancel(from version: GroupGameVersion) async {
         await manage(.cancel, from: version)
     }
@@ -357,7 +385,7 @@ final class GroupGameScoring {
     func retry() async {
         guard canRetry else { return }
         if let ownerPending {
-            await sendManagement(ownerPending)
+            await sendOnlineChange(ownerPending)
         } else {
             do {
                 let local = try journal()
@@ -435,33 +463,42 @@ final class GroupGameScoring {
             changeIssue = "This game changed. Review the latest information before trying again."
             return
         }
-        await sendManagement(GroupGameOperation(id: UUID(), groupID: header.groupID, gameID: header.id,
-                                                expectedVersion: version, action: action))
+        await sendOnlineChange(GroupGameOperation(id: UUID(), groupID: header.groupID, gameID: header.id,
+                                                  expectedVersion: version, action: action))
     }
 
-    private func sendManagement(_ operation: GroupGameOperation) async {
+    private func sendOnlineChange(_ operation: GroupGameOperation) async {
         let local = try? journal()
-        ownerPending = operation
+        let before = editVersion
+        if operation.action.requiresOwner { ownerPending = operation }
         isFresh = false
         isSubmitting = true
         changeIssue = nil
         defer { isSubmitting = false }
         do {
-            _ = try await perform(operation)
+            let receipt = try await perform(operation)
             if case .delete = operation.action {
                 flagLocalChange(in: local, hide: true)
                 markDeleted()
             }
             guard canView else { discardInaccessibleGame(); return }
             ownerPending = nil
-            awaitingOwnerReadback = true
+            awaitingOnlineReadback = true
+            if case .rename = operation.action { didRename() }
             await reload()
+            if case .rename = operation.action, let before, before.confirmed == operation.expectedVersion,
+               let after = editVersion, after.confirmed.revision == receipt.revision,
+               receipt.committedVersion.map({ $0 == after.confirmed }) != false, hasLiveSnapshot {
+                // Carry open score editors across this confirmed metadata-only revision.
+                if draft?.version == before { draft?.version = after }
+                if suspendedEntry?.version == before { suspendedEntry?.version = after }
+            }
         } catch {
             guard handleAccess(error) else { return }
             switch error {
             case GroupGameError.staleGame, GroupGameError.scorekeeperUnavailable, GroupGameError.deletionTooLarge,
                  GroupGameError.notScorekeeper, GroupGameError.invalidTransition, GroupGameError.gameNotFound,
-                 GroupRosterError.notAuthorized:
+                 GroupGameError.renameNotAuthorized, GroupGameError.invalidTitle, GroupRosterError.notAuthorized:
                 ownerPending = nil
                 changeIssue = GroupsModel.message(for: error)
                 await reload()
@@ -470,7 +507,11 @@ final class GroupGameScoring {
                 flagLocalChange(in: local, hide: true)
                 markDeleted()
             default:
-                changeIssue = "Couldn’t confirm the change. Retry to check the same request."
+                if case .rename = operation.action {
+                    changeIssue = "Couldn’t confirm the name change. Refresh the game before trying again."
+                } else {
+                    changeIssue = "Couldn’t confirm the change. Retry to check the same request."
+                }
             }
         }
     }
@@ -592,7 +633,7 @@ final class GroupGameScoring {
                 showsPreviouslyConfirmedScores = false
                 isFresh = true
                 isDeleted = false
-                awaitingOwnerReadback = false
+                awaitingOnlineReadback = false
                 journalReadFailed = false
                 if saved?.editID != previousEditID { coordinator.journalChanged() }
                 classifiedJournalChange = coordinator.changeID
@@ -676,7 +717,7 @@ final class GroupGameScoring {
         suspendedEntry = nil
         showsLocalScorecard = false
         showsPreviouslyConfirmedScores = false
-        awaitingOwnerReadback = false
+        awaitingOnlineReadback = false
         isFresh = false
         isDeleted = true
     }

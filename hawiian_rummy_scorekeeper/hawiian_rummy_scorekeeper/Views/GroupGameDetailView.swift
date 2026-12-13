@@ -11,6 +11,9 @@ struct GroupGameDetailView: View {
     @State private var revealOverallStandings = false
     @State private var reviewing: ReviewPresentation?
     @State private var showingScoreEntry = false
+    @State private var showingRename = false
+    @State private var renameVersion: GroupGameVersion?
+    @State private var renamedTitle = ""
     @State private var reassigning: GroupGameHeader?
     @State private var confirmation: Confirmation?
     @State private var confirming = false
@@ -20,10 +23,10 @@ struct GroupGameDetailView: View {
         var id: GroupGameJournal.Scope { review.scope }
     }
 
-    init(route: GroupGameRoute, model: GroupsModel) {
+    init(route: GroupGameRoute, model: GroupsModel, didRename: @escaping () -> Void = {}) {
         self.route = route
         self.model = model
-        _scoring = State(initialValue: GroupGameScoring(route: route, groups: model))
+        _scoring = State(initialValue: GroupGameScoring(route: route, groups: model, didRename: didRename))
     }
 
     var body: some View {
@@ -56,7 +59,22 @@ struct GroupGameDetailView: View {
                     Button("Refresh", systemImage: "arrow.clockwise") { Task { await scoring.refresh(forceConflictRead: true) } }
                         .disabled(!scoring.online || scoring.isBusy)
                 }
+                if let header = scoring.renameHeader {
+                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Rename") {
+                            renameVersion = header.version
+                            renamedTitle = header.title ?? header.createdAt.map(Game.defaultTitle(for:)) ?? "Group Game"
+                            showingRename = true
+                        }
+                        .disabled(!scoring.canRename)
+                    }
+                }
             }
+        }
+        .gameRenameAlert(isPresented: $showingRename, title: $renamedTitle) { name in
+            guard let renameVersion else { return }
+            Task { await scoring.rename(to: name, from: renameVersion) }
         }
         .task {
             let monitor = NWPathMonitor()
@@ -492,7 +510,7 @@ private struct GroupGameConnectionStatus: View {
 
     var isRoutine: Bool {
         scoring.online && !checkingConnection && !scoring.isBusy && scoring.loadIssue == nil &&
-        scoring.changeIssue == nil && !scoring.awaitingOwnerReadback && !scoring.hasRetryRequest &&
+        scoring.changeIssue == nil && !scoring.awaitingOnlineReadback && !scoring.hasRetryRequest &&
         scoring.syncStatus == "Synced"
     }
 
@@ -508,6 +526,10 @@ private struct GroupGameConnectionStatus: View {
             if !scoring.online && (scoring.loadIssue == nil || scoring.canScore) {
                 Label(offlineMessage, systemImage: "wifi.slash")
             }
+            if !scoring.online && !checkingConnection && scoring.renameHeader != nil {
+                Text("Connect to iCloud to rename this game.")
+                    .foregroundStyle(.secondary)
+            }
         }
         if let status = scoring.syncStatus {
             if status == "Synced" {
@@ -519,8 +541,8 @@ private struct GroupGameConnectionStatus: View {
                 Label(status, systemImage: "clock.arrow.circlepath")
             }
         }
-        if !scoring.isBusy && scoring.awaitingOwnerReadback {
-            Label("Change saved. Refresh to see the latest scores.", systemImage: "clock")
+        if !scoring.isBusy && scoring.awaitingOnlineReadback {
+            Label("Change saved. Refresh to see the latest game.", systemImage: "clock")
         }
         if let issue = scoring.changeIssue {
             Label(issue, systemImage: "exclamationmark.circle")

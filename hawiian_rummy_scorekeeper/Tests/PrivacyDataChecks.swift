@@ -54,16 +54,33 @@ extension GroupsFoundationChecks {
         guard let pending = AppDataExport.PendingChange(gameID: gameID, operation: operation) else {
             throw CocoaError(.coderInvalidValue)
         }
+        let access = GroupRosterAccess(role: .owner, groupID: group.id, account: "export fixture")
+        let players = [GroupGameParticipant(playerID: player.id, displayName: "Group snapshot"),
+                       GroupGameParticipant(playerID: UUID(), displayName: "Second player")]
+        func sharedGame(id: UUID, title: String?) -> AppDataExport.SharedGame {
+            let header = GroupGameHeader(
+                id: id, groupID: group.id, participants: players, creatorKey: access.creatorKey,
+                scorekeeperKey: access.creatorKey, roundCount: 1, completedAt: nil, cancelledAt: nil,
+                createdAt: nil, updatedAt: nil, version: .init(revision: 1, changeTag: "export fixture"), title: title
+            )
+            return .init(.init(header: header, rounds: []), access: access)
+        }
         var groups = AppDataExport.Groups.unavailable
         groups.confirmed = [.init(scope: scope, id: group.id, name: group.name, yourRole: "owner",
-                                  roster: [], games: [], pendingLocalChanges: [pending])]
+                                  roster: [], games: [sharedGame(id: gameID, title: "Friday Rummy"),
+                                                      sharedGame(id: UUID(), title: nil)], pendingLocalChanges: [pending])]
         let data = try AppDataExport(exportedAt: .now, personal: personal, groups: groups).json()
-        _ = try JSONSerialization.jsonObject(with: data)
+        let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let sharedGroups = (payload?["groups"] as? [String: Any])?["confirmed"] as? [[String: Any]]
+        let sharedGames = sharedGroups?.first?["games"] as? [[String: Any]]
+        try check(sharedGames?.count == 2 && sharedGames?.first?["title"] as? String == "Friday Rummy" &&
+                  sharedGames?.last?["title"] == nil, "Export native group names and omit the field for legacy unnamed games")
         let json = String(decoding: data, as: UTF8.self)
         try check(json.contains("Pending sync") && json.contains("isIncomplete") && json.contains("Synthetic sync notice"),
                   "Expose pending changes and incomplete/sync notices")
         try check(!json.contains("private-account-identifier") && !json.contains("expectedVersion") &&
-                  !json.contains("Deleted game"), "Keep authorization details and deleted content out of export JSON")
+                  !json.contains("Deleted game") && !json.contains(access.creatorKey) && !json.contains("changeTag"),
+                  "Keep authorization details and deleted content out of export JSON")
 
         let url = directory.appending(path: "legacy-privacy.store")
         let cacheSchema = Schema([GroupAccountCache.self])

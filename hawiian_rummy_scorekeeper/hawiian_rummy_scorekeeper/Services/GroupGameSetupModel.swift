@@ -29,6 +29,9 @@ final class GroupGameSetup {
             guard selectedScope != oldValue else { return }
             selection = GroupGameSelection()
             roster = nil
+            existingTitles = []
+            titlesKey = nil
+            titleIssue = nil
             loadedKey = nil
             loadIssue = nil
             saveIssue = nil
@@ -43,6 +46,10 @@ final class GroupGameSetup {
     private(set) var saveIssue: String?
     private var loadedKey: LoadKey?
     private var roster: GroupRosterContents?
+    private var existingTitles: [String] = []
+    private var titlesKey: LoadKey?
+    private(set) var titleIssue: String?
+    var customTitle: String?
     private var request = UUID()
     private var pending: GroupGameOperation?
     private let authorize: (GroupSummary, GroupsModel.GameCreationSession) async throws -> GroupRosterAccess
@@ -88,9 +95,11 @@ final class GroupGameSetup {
     var hasLoadedRoster: Bool { loadedKey == loadKey && roster != nil }
     var canCopyPlayers: Bool { online && canEditSelection && hasLoadedRoster && roster?.access.canAdd == true }
     var canEditSelection: Bool { !isSaving && pending == nil }
+    var suggestedTitle: String { Game.nextDefaultTitle(for: .now, existingTitles: existingTitles) }
+    private var canUseDefaultTitle: Bool { titlesKey == loadKey }
     var canStart: Bool {
         online && group != nil && hasLoadedRoster && roster?.access.canAdd == true && !isSaving &&
-            (pending != nil || selection.canStart)
+            (pending != nil || (selection.canStart && (customTitle.flatMap(Game.normalizedTitle) != nil || canUseDefaultTitle)))
     }
 
     func select(_ id: UUID, isSelected: Bool) {
@@ -103,6 +112,10 @@ final class GroupGameSetup {
         pending = nil
         selection = GroupGameSelection()
         roster = nil
+        existingTitles = []
+        titlesKey = nil
+        titleIssue = nil
+        customTitle = nil
         loadedKey = nil
         saveIssue = nil
         permissionIssue = nil
@@ -213,7 +226,7 @@ final class GroupGameSetup {
         loadedKey = nil
         isLoading = false
         loadIssue = nil
-        guard let group else { return }
+        guard let group, let session = key.session else { return }
         isLoading = true
         defer { if request == id { isLoading = false } }
         do {
@@ -233,6 +246,22 @@ final class GroupGameSetup {
             guard request == id, key == loadKey, !Task.isCancelled else { return }
             if Self.isPermissionLoss(error) { denyChoice(group.scope) }
             loadIssue = GroupsModel.message(for: error)
+            return
+        }
+        isLoading = false
+        guard titlesKey != key else { return }
+        titleIssue = nil
+        do {
+            let headers = try await groups.withSharedGroup(group, session: session.session) { repository, account in
+                try await repository.gameHistory(for: group, account: account)
+            }
+            guard request == id, key == loadKey, !Task.isCancelled else { return }
+            existingTitles = headers.compactMap(\.title)
+            titlesKey = key
+        } catch {
+            guard request == id, key == loadKey, !Task.isCancelled else { return }
+            if Self.isPermissionLoss(error) { denyChoice(group.scope) }
+            titleIssue = "Couldn’t load the default name. Enter a game name or refresh to try again."
         }
     }
 
@@ -240,7 +269,9 @@ final class GroupGameSetup {
         guard canStart, let group else { return nil }
         let session = groups.accountGeneration
         let account = groups.account
-        let operation = pending ?? .create(groupID: group.id, gameID: UUID(), playerIDs: selection.playerIDs)
+        let title = Game.titleForCreation(customTitle, suggestedTitle: suggestedTitle)
+        let operation = pending ?? .create(groupID: group.id, gameID: UUID(), playerIDs: selection.playerIDs,
+                                           title: title)
         pending = operation
         isSaving = true
         saveIssue = nil

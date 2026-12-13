@@ -143,7 +143,10 @@ final class GroupGameSyncCoordinator {
                 if case .synced = head.state {
                     committed = head
                 } else {
-                    committed = try await submitHead(head, entry: entry, job: job, automatic: automatic)
+                    guard let submitted = try await submitHead(head, entry: entry, job: job, automatic: automatic) else {
+                        return nil
+                    }
+                    committed = submitted
                 }
 
                 try requireCurrent(job, automatic: automatic)
@@ -187,7 +190,7 @@ final class GroupGameSyncCoordinator {
 
     private func submitHead(
         _ head: GroupGameJournal.Operation, entry: GroupGameJournal.Entry, job: Job, automatic: Bool
-    ) async throws -> GroupGameJournal.Operation {
+    ) async throws -> GroupGameJournal.Operation? {
         let scope = job.journal.scope
         var request = head.request
         if head.state == .pendingConfirmation {
@@ -215,7 +218,18 @@ final class GroupGameSyncCoordinator {
         }
         show("Syncing · \(entry.operations.count) remaining", scope: scope)
         trace(entry, "Submitting operation \(head.sequence) from revision \(version.revision) with its saved change tag")
-        let receipt = try await job.submit(request)
+        let receipt: GroupGameReceipt
+        do {
+            receipt = try await job.submit(request)
+        } catch GroupGameError.staleGame where head.state == .pendingSync {
+            // This invocation prepared the first attempt. The store reports staleGame for a rejected
+            // submission only after checking receipts. A stale retry can't settle an earlier attempt.
+            try requireCurrent(job, automatic: automatic)
+            if let saved = try job.journal.reviewRejectedSubmission(request) {
+                trace(saved, "First submission rejected · Scores kept for review")
+            }
+            return nil
+        }
         try requireCurrent(job, automatic: automatic)
         return try acknowledge(receipt, in: job)
     }

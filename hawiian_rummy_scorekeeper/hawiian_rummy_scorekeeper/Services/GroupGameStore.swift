@@ -5,6 +5,7 @@ enum GroupGameError: LocalizedError, Equatable {
     case wrongGroup, notScorekeeper, gameNotFound, invalidRecord, invalidPlayers
     case invalidScores, invalidTransition, staleGame, reusedOperation
     case gameDeleted, scorekeeperUnavailable, deletionTooLarge
+    case invalidTitle, renameNotAuthorized
 
     var errorDescription: String? {
         switch self {
@@ -20,6 +21,8 @@ enum GroupGameError: LocalizedError, Equatable {
         case .gameDeleted: "This group game was permanently deleted."
         case .scorekeeperUnavailable: "That member is no longer eligible to keep score. Refresh and choose an active member."
         case .deletionTooLarge: "This game exceeds CloudKit’s limit for a single permanent deletion."
+        case .invalidTitle: "Enter a name for this game."
+        case .renameNotAuthorized: "Only the group owner or the game’s creator can rename this game."
         }
     }
 }
@@ -179,21 +182,30 @@ struct GroupGameStore {
         for operation: GroupGameOperation, revision: Int, access: GroupRosterAccess
     ) async throws -> (records: [GroupStoredRecord], deleting: [CKRecord.ID]) {
         let game = operation.gameID
-        if case .create(let playerIDs) = operation.action {
+        if case .create(let playerIDs, let title) = operation.action {
             if let existing = try await store.record(for: gameID(game)), try isDeleted(existing, game: game) {
                 throw GroupGameError.gameDeleted
             }
-            return (try await createRecords(id: game, playerIDs: playerIDs, key: access.creatorKey), [])
+            return (try await createRecords(id: game, playerIDs: playerIDs, title: title, key: access.creatorKey), [])
         }
         let (entry, header) = try await fetchHeader(game)
-        if !operation.action.requiresOwner, !access.isScorekeeper(header.scorekeeperKey) {
+        if case .rename = operation.action {
+            guard access.canRename(header) else { throw GroupGameError.renameNotAuthorized }
+        } else if !operation.action.requiresOwner, !access.isScorekeeper(header.scorekeeperKey) {
             throw GroupGameError.notScorekeeper
         }
         guard header.version == operation.expectedVersion else { throw GroupGameError.staleGame }
+        if case .rename(let title) = operation.action {
+            guard let title = Game.normalizedTitle(title) else { throw GroupGameError.invalidTitle }
+            entry.record["title"] = title
+            entry.record["revision"] = revision
+            return ([entry], [])
+        }
         if case .delete = operation.action {
             let children = try await childrenForDeletion(header)
             entry.record["revision"] = revision
             entry.record["deletedAt"] = Date.now
+            if entry.record["title"] != nil { entry.record["title"] = nil }
             for key in ["participants", "creatorKey", "scorekeeperKey", "roundCount", "completedAt", "cancelledAt"] {
                 entry.record[key] = nil
             }
@@ -203,7 +215,7 @@ struct GroupGameStore {
         entry.record["revision"] = revision
 
         switch operation.action {
-        case .create, .delete:
+        case .create, .rename, .delete:
             throw GroupGameError.invalidTransition
         case .saveHand(let number, let hand):
             guard (1...header.roundCount).contains(number) else { throw GroupGameError.invalidTransition }
@@ -262,7 +274,7 @@ struct GroupGameStore {
         return children.map(\.record.recordID)
     }
 
-    private func createRecords(id: UUID, playerIDs: [UUID], key: String) async throws -> [GroupStoredRecord] {
+    private func createRecords(id: UUID, playerIDs: [UUID], title: String?, key: String) async throws -> [GroupStoredRecord] {
         guard playerIDs.count >= GroupGameSelection.minimumPlayers,
               Set(playerIDs).count == playerIDs.count else { throw GroupGameError.invalidPlayers }
         let available = try await loadPlayers().filter { $0.groupID == groupID && $0.retiredAt == nil }
@@ -271,6 +283,7 @@ struct GroupGameStore {
             return GroupGameParticipant(playerID: playerID, displayName: player.displayName)
         }
         let header = newRecord(GroupRecordTypes.game, id: gameID(id), parent: root)
+        if let title = title.flatMap(Game.normalizedTitle) { header.record["title"] = title }
         header.record["participants"] = try encode(participants)
         header.record["creatorKey"] = key
         header.record["scorekeeperKey"] = key
@@ -321,7 +334,8 @@ struct GroupGameStore {
         return GroupGameHeader(
             id: game, groupID: groupID, participants: participants, creatorKey: creator, scorekeeperKey: scorekeeper,
             roundCount: roundCount, completedAt: completed, cancelledAt: cancelled, createdAt: record.creationDate,
-            updatedAt: record.modificationDate, version: GroupGameVersion(revision: revision, changeTag: tag)
+            updatedAt: record.modificationDate, version: GroupGameVersion(revision: revision, changeTag: tag),
+            title: (record["title"] as? String).flatMap(Game.normalizedTitle)
         )
     }
 
@@ -522,7 +536,7 @@ private extension GroupCloudStore {
     func gameHeaderRecords() async throws -> [GroupStoredRecord] {
         var headers: [CKRecord.ID: GroupStoredRecord] = [:]
         var token: CKServerChangeToken?
-        let keys = ["participants", "creatorKey", "scorekeeperKey", "revision", "roundCount", "completedAt",
+        let keys = ["title", "participants", "creatorKey", "scorekeeperKey", "revision", "roundCount", "completedAt",
                     "cancelledAt", "deletedAt"]
         while true {
             let page = try await database.recordZoneChanges(inZoneWith: zoneID, since: token, desiredKeys: keys)

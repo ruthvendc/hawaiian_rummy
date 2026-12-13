@@ -162,6 +162,7 @@ struct AppDataExport: Encodable {
         }
 
         let id: UUID
+        let title: String?
         let status: String
         let createdAt: Date?
         let updatedAt: Date?
@@ -174,6 +175,7 @@ struct AppDataExport: Encodable {
         init(_ snapshot: GroupGameSnapshot, access: GroupRosterAccess) {
             let header = snapshot.header
             id = header.id
+            title = header.title
             status = header.status.title
             createdAt = header.createdAt
             updatedAt = header.updatedAt

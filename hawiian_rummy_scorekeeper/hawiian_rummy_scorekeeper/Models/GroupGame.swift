@@ -58,6 +58,7 @@ struct GroupGameHeader: Codable, Equatable, Identifiable {
     let createdAt: Date?
     let updatedAt: Date?
     let version: GroupGameVersion
+    var title: String? = nil
 
     var status: GroupGameStatus {
         if cancelledAt != nil { return .cancelled }
@@ -175,7 +176,8 @@ struct GroupGameSelection {
 // Keep the entire command, including its original version and ID, for retries.
 struct GroupGameOperation: Codable, Equatable {
     enum Action: Codable, Equatable {
-        case create(playerIDs: [UUID])
+        case create(playerIDs: [UUID], title: String? = nil)
+        case rename(title: String)
         case saveHand(round: Int, hand: GroupGameHand)
         case startNextRound
         case complete
@@ -186,7 +188,7 @@ struct GroupGameOperation: Codable, Equatable {
         var requiresOwner: Bool {
             switch self {
             case .reassignScorekeeper, .cancel, .delete: true
-            case .create, .saveHand, .startNextRound, .complete: false
+            case .create, .rename, .saveHand, .startNextRound, .complete: false
             }
         }
     }
@@ -197,8 +199,9 @@ struct GroupGameOperation: Codable, Equatable {
     let expectedVersion: GroupGameVersion?
     let action: Action
 
-    static func create(groupID: UUID, gameID: UUID, playerIDs: [UUID]) -> Self {
-        Self(id: gameID, groupID: groupID, gameID: gameID, expectedVersion: nil, action: .create(playerIDs: playerIDs))
+    static func create(groupID: UUID, gameID: UUID, playerIDs: [UUID], title: String? = nil) -> Self {
+        Self(id: gameID, groupID: groupID, gameID: gameID, expectedVersion: nil,
+             action: .create(playerIDs: playerIDs, title: title))
     }
 }
 

@@ -46,4 +46,4 @@ xcrun --sdk macosx swiftc -D DEBUG -default-isolation MainActor \
     "$project_dir/Tests/GroupRecordsCacheChecks.swift" \
     -o "$output_dir/GroupGameChecks"
 
-"$output_dir/GroupGameChecks"
+"$output_dir/GroupGameChecks" "$@"

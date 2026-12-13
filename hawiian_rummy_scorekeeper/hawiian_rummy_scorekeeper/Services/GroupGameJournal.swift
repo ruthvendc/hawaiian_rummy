@@ -187,6 +187,21 @@ final class GroupGameJournal {
             return request
         }
 
+        func reviewRejectedSubmission(_ prepared: GroupGameOperation) throws -> Entry? {
+            try store.update(scope) { previous in
+                guard var entry = previous, !entry.needsReview, let head = entry.operations.first,
+                      head.request == prepared, head.state == .pendingConfirmation, head.committedVersion == nil,
+                      prepared.expectedVersion == entry.confirmed.header.version else {
+                    throw GroupGameJournalError.staleEditor
+                }
+                entry.operations[0].request = GroupGameOperation(id: prepared.id, groupID: prepared.groupID,
+                    gameID: prepared.gameID, expectedVersion: nil, action: prepared.action)
+                entry.flagUnsentOperations()
+                entry.replayBlocked = true
+                return entry
+            }
+        }
+
         func append(_ action: GroupGameOperation.Action, editID: UUID, submitImmediately: Bool) throws -> Entry {
             let saved = try store.update(scope) { previous in
                 guard var entry = previous, entry.editID == editID else { throw GroupGameJournalError.staleEditor }

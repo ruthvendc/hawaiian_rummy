@@ -1584,6 +1584,117 @@ extension GroupGameChecks {
         }
     }
 
+    static func renameRacingPreparedScore() async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        let actions = [reviewHand(sample, number: 1, points: 8), reviewHand(sample, number: 2, points: 12)]
+        let queued = try sample.queue(actions, in: journal)
+        let rename = change(sample.base, .rename(title: "Renamed during score replay"))
+        sample.fixture.transport.beforeSave = { _ = try await sample.owner.perform(rename) }
+        var submissions: [GroupGameOperation] = []
+        let job = sample.job(journal, send: { operation in
+            submissions.append(operation)
+            return try await sample.member.perform(operation)
+        })
+        await GroupGameSyncCoordinator().run(job)
+        let attempted = try require(submissions.first, "The first score was submitted against the old version")
+        let shared = try await sample.member.load(sample.gameID)
+        let receipt = try await sample.member.receipt(for: attempted)
+        let reopened = try sample.open()
+        let retained = try require(reopened.load(), "Reopen the retained scoring sequence")
+        try check(submissions.count == 1 && attempted.expectedVersion == sample.base.header.version &&
+                  receipt == nil && shared.header.title == "Renamed during score replay" &&
+                  shared.rounds == sample.base.rounds && retained.confirmed == sample.base && retained.needsReview &&
+                  retained.operations.map(\.request) == queued.operations.map(\.request) &&
+                  retained.operations.allSatisfy(\.isLocalOnly),
+                  "The definitive first-attempt rejection durably preserves the whole sequence for recovery")
+
+        let groups = await reviewGroups(sample, journal: reopened.store)
+        let wasPaused = groups.gameSync.automaticReplayPaused
+        groups.gameSync.setAutomaticReplayPaused(true)
+        defer { groups.gameSync.setAutomaticReplayPaused(wasPaused) }
+        let review = GroupGameReviewModel(scope: sample.scope, groups: groups, readShared: {
+            try await sample.member.loadWithAccess(sample.gameID)
+        }, resolutionReads: .init(authorize: sample.member.authorize,
+                                  receipt: { _ in throw ReviewFailure("Definitively rejected work needs no receipt reconciliation") },
+                                  load: { try await sample.member.load(sample.gameID) }))
+        await review.refresh()
+        guard case .available(let confirmation) = review.recoveryOffer else {
+            throw ReviewFailure("A rejected first submission should offer Recover Local Changes")
+        }
+        let commitsAfterRename = sample.fixture.transport.commits
+        await review.recover(confirmation)
+        let recovered = try require(reopened.load(), "Recovery queued both original hands")
+        let projected = try recovered.scorecard()
+        try check(recovered.confirmed == shared && !recovered.needsReview && confirmation.changeCount == actions.count &&
+                  recovered.operations.map(\.request) == queued.operations.map(\.request) &&
+                  sample.fixture.transport.commits == commitsAfterRename,
+                  "Recovery adopts the renamed scorecard and queues the same requests without a server write")
+
+        let restart = GroupGameSyncCoordinator()
+        await restart.run(job, oneOperation: true)
+        await GroupGameSyncCoordinator().run(job)
+        await restart.run(job)
+        let final = try await sample.owner.load(sample.gameID)
+        try check(try reopened.load()?.operations.isEmpty == true && final.header.title == shared.header.title &&
+                  final.rounds == projected.rounds && sample.fixture.transport.commits == commitsAfterRename + actions.count &&
+                  submissions.dropFirst().map(\.id) == queued.operations.map(\.request.id) &&
+                  submissions.dropFirst().compactMap { $0.expectedVersion?.revision } ==
+                      actions.indices.map { shared.header.version.revision + $0 },
+                  "Each recovered score is applied once on the new revision and the renamed title survives")
+        let scoring = GroupGameScoring(hasGroup: { true }, load: {
+            let (game, access) = try await sample.member.loadWithAccess(sample.gameID)
+            return .init(game: game, access: access, scorekeeperName: "You")
+        }, perform: sample.member.perform, journal: { reopened })
+        scoring.online = true
+        await scoring.refresh()
+        scoring.beginScores(round: 1, hand: 3)
+        try check(scoring.draft?.hand == 3 && scoring.navigationTitle == shared.header.title,
+                  "Normal score entry resumes at the next hand after recovery")
+    }
+
+    static func renameRacingAmbiguousScoreRetry() async throws {
+        let sample = try await ReplayFixture()
+        defer { sample.cleanup() }
+        let journal = try sample.open()
+        let queued = try sample.queue([reviewHand(sample, number: 1, points: 9)], in: journal)
+        sample.fixture.transport.beforeSave = { throw GroupAtomicWriteError.unconfirmed(CKError(.networkFailure)) }
+        await GroupGameSyncCoordinator().run(sample.job(journal))
+        let unresolved = try require(journal.load()?.operations.first, "An ambiguous attempt remains frozen")
+        try check(unresolved.state == .pendingConfirmation && unresolved.request.expectedVersion == sample.base.header.version &&
+                  unresolved.request.id == queued.operations.first?.request.id,
+                  "A missing receipt after a transport failure does not reclassify the prepared request")
+
+        let rename = change(sample.base, .rename(title: "Renamed during a score retry"))
+        sample.fixture.transport.beforeSave = { _ = try await sample.owner.perform(rename) }
+        let reopened = try sample.open()
+        await GroupGameSyncCoordinator().run(sample.job(reopened, send: { operation in
+            try check(operation == unresolved.request, "A retry must submit the original frozen request")
+            return try await sample.member.perform(operation)
+        }))
+        let retained = try require(reopened.load(), "The unresolved score survives a definitive rejection on retry")
+        let shared = try await sample.member.load(sample.gameID)
+        try check(retained.needsReview && retained.operations.first?.request == unresolved.request &&
+                  (try GroupGameReviewInspection(entry: retained)).resolution == .checkReceipt &&
+                  shared.header.title == "Renamed during a score retry" && shared.rounds == sample.base.rounds,
+                  "A later stale rejection does not resolve the earlier ambiguous submission")
+        let groups = await reviewGroups(sample, journal: reopened.store)
+        let review = GroupGameReviewModel(scope: sample.scope, groups: groups, readShared: {
+            try await sample.member.loadWithAccess(sample.gameID)
+        }, resolutionReads: .init(authorize: sample.member.authorize, receipt: sample.member.receipt(for:),
+                                  load: { try await sample.member.load(sample.gameID) }))
+        await review.refresh()
+        guard case .checkReceipt = review.resolutionOffer, review.recoveryOffer == nil else {
+            throw ReviewFailure("An ambiguous submission must offer receipt reconciliation")
+        }
+        let commits = sample.fixture.transport.commits
+        await review.reconcile()
+        try check(try reopened.load() == retained && sample.fixture.transport.commits == commits &&
+                  review.resolutionMessage?.contains("awaiting confirmation") == true,
+                  "An absent receipt keeps the frozen scores on-device and prevents any rewrite or replay")
+    }
+
     private static func recoverCompatibleChangeSet() async throws {
         let sample = try await ReplayFixture()
         defer { sample.cleanup() }
@@ -1631,6 +1742,7 @@ extension GroupGameChecks {
         }
 
         try await perform(.reassignScorekeeper(participantKey: sample.fixture.scorekeeperKey("member-participant")), by: sample.owner)
+        try await perform(.rename(title: "Renamed while scores were offline"), by: sample.owner)
         let shared = try await scorer.load(sample.gameID)
         await review.refresh()
         guard case .available(let superseded) = review.recoveryOffer else { throw ReviewFailure("Missing recovery offer") }
@@ -1689,6 +1801,7 @@ extension GroupGameChecks {
         _ = await GroupGameSyncCoordinator().run(job)
         let ownerView = try await sample.owner.load(sample.gameID)
         try check(try reopened.load()?.operations.isEmpty == true && ownerView.rounds == projection.rounds &&
+                  ownerView.header.title == "Renamed while scores were offline" &&
                   submissions.map(\.id) == blocked.operations.map(\.request.id) && submissions.map(\.action) == actions &&
                   submissions.compactMap { $0.expectedVersion?.revision } == actions.indices.map { shared.header.version.revision + $0 } &&
                   sample.fixture.transport.commits == before + actions.count,

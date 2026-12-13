@@ -49,6 +49,15 @@ final class Game {
     var isComplete: Bool { completedAt != nil }
     var sortedRounds: [GameRound] { (rounds ?? []).sorted { $0.number < $1.number } }
 
+    static func normalizedTitle(_ title: String) -> String? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func titleForCreation(_ customTitle: String?, suggestedTitle: String) -> String {
+        customTitle.flatMap(normalizedTitle) ?? suggestedTitle
+    }
+
     static func defaultTitle(for date: Date) -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -63,7 +72,7 @@ final class Game {
             if title == baseTitle { return 1 }
             guard title.hasPrefix(numberedPrefix),
                   let number = Int(title.dropFirst(numberedPrefix.count)),
-                  number >= 2 else { return nil }
+                  (2..<Int.max).contains(number) else { return nil }
             return number
         }.max()
 

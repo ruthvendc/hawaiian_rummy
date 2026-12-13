@@ -58,6 +58,9 @@ struct GroupGameSetupFields: View {
                     .disabled(setup.groups.isRefreshing || setup.isCheckingChoices)
             }
         }
+        GameNameSection(title: Binding(get: { setup.customTitle ?? setup.suggestedTitle },
+                                       set: { setup.customTitle = $0 }))
+            .disabled(!setup.canEditSelection)
         Section {
             Group {
                 if !setup.online {
@@ -79,6 +82,11 @@ struct GroupGameSetupFields: View {
                             copyPlayers(group)
                         }
                     }
+                }
+                if let issue = setup.titleIssue {
+                    Text(issue).foregroundStyle(.secondary)
+                    Button("Refresh Game Name") { Task { await setup.loadRoster() } }
+                        .disabled(setup.isSaving)
                 }
                 if setup.isSaving { ProgressView("Starting game…") }
                 if let issue = setup.saveIssue { Text(issue).foregroundStyle(.secondary) }

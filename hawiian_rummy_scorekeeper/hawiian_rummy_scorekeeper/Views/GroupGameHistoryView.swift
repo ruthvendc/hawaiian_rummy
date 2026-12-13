@@ -4,9 +4,10 @@ import SwiftUI
 struct GroupGameHistoryView: View {
     let group: GroupSummary
     let model: GroupsModel
+    @State private var historyRevision = UUID()
 
     var body: some View {
-        GroupGameReadScreen(group: group, model: model, title: "Games") {
+        GroupGameReadScreen(group: group, model: model, title: "Games", revision: historyRevision) {
             try await model.withSharedGroup(group) { repository, account in
                 let games = try await repository.gameHistory(for: group, account: account)
                 let names = games.isEmpty ? [:] : try await repository.gameScorekeeperNames(for: group, account: account)
@@ -21,7 +22,7 @@ struct GroupGameHistoryView: View {
                     ForEach(history.games) { game in
                         let route = GroupGameRoute(group: group, gameID: game.id)
                         NavigationLink {
-                            GroupGameDetailView(route: route, model: model)
+                            GroupGameDetailView(route: route, model: model) { historyRevision = UUID() }
                         } label: {
                             if model.canShowGameHistorySummary(route) {
                                 GroupGameSummary(header: game, scorekeeper: history.scorekeepers[game.scorekeeperKey])
@@ -43,7 +44,13 @@ struct GroupGameSummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let date = header.createdAt {
+            if let title = header.title {
+                Text(title).font(.headline)
+                if let date = header.createdAt {
+                    Text(date.formatted(date: .abbreviated, time: .shortened))
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+            } else if let date = header.createdAt {
                 Text(date.formatted(date: .abbreviated, time: .shortened)).font(.headline)
             } else {
                 Text("Group Game").font(.headline)
@@ -81,6 +88,7 @@ private struct GroupGameReadScreen<Value, Content: View>: View {
     let group: GroupSummary
     let model: GroupsModel
     let title: String
+    let revision: UUID
     let load: () async throws -> Value
     @ViewBuilder let content: (Value) -> Content
     @Environment(\.scenePhase) private var scenePhase
@@ -96,12 +104,13 @@ private struct GroupGameReadScreen<Value, Content: View>: View {
     private var canLoad: Bool { canView && hasPath == true && scenePhase == .active }
 
     init(
-        group: GroupSummary, model: GroupsModel, title: String, load: @escaping () async throws -> Value,
+        group: GroupSummary, model: GroupsModel, title: String, revision: UUID, load: @escaping () async throws -> Value,
         @ViewBuilder content: @escaping (Value) -> Content
     ) {
         self.group = group
         self.model = model
         self.title = title
+        self.revision = revision
         self.load = load
         self.content = content
         _viewingAccount = State(initialValue: model.account)
@@ -140,7 +149,7 @@ private struct GroupGameReadScreen<Value, Content: View>: View {
             let monitor = NWPathMonitor()
             for await path in monitor { hasPath = path.status == .satisfied }
         }
-        .task(id: LoadKey(available: canLoad, session: model.accountGeneration)) {
+        .task(id: LoadKey(available: canLoad, session: model.accountGeneration, revision: revision)) {
             await reload()
         }
         .onChange(of: canView) { _, visible in
@@ -175,5 +184,6 @@ private struct GroupGameReadScreen<Value, Content: View>: View {
     private struct LoadKey: Equatable {
         let available: Bool
         let session: UUID
+        let revision: UUID
     }
 }

@@ -52,6 +52,10 @@ struct GroupRosterAccess: Codable, Equatable {
         role == .owner || (role == .editor && creatorKey == player.creatorKey)
     }
 
+    func canRename(_ game: GroupGameHeader) -> Bool {
+        role == .owner || (role == .editor && creatorKey == game.creatorKey)
+    }
+
     func requireAdd() throws {
         guard canAdd else { throw GroupRosterError.notAuthorized }
     }
